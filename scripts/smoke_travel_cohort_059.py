@@ -330,6 +330,7 @@ def main() -> None:
         raise AssertionError("Incomplete dedicated Travel capture was not surfaced as partial sync coverage.")
     complete_coverage = {
         "own_roster_coverage": [{"status": "complete"}],
+        "direct_schedule_shift_ids": [771],
         "direct_schedule_coverage": [{"status": "complete", "note": "All-locations schedule capture completed."}],
         "travel_schedule_coverage": [{"status": "complete"}],
     }

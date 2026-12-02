@@ -2941,6 +2941,34 @@ def active_sync_generation_for_user(user_id: int) -> sqlite3.Row | None:
         ).fetchone()
 
 
+def generation_shared_refresh_attempted(generation_id: int, user_id: int) -> bool:
+    """A generation gets one shared attempt; recovery is a later generation."""
+    with get_connection() as conn:
+        row = conn.execute(
+            """SELECT 1 FROM sync_generation_members
+               WHERE generation_id=? AND user_id<>? AND status IN ('success','partial','error')
+               LIMIT 1""",
+            (generation_id, user_id),
+        ).fetchone()
+    return row is not None
+
+
+def daily_shared_retry_state(since: str) -> dict[str, object]:
+    """Durable daily shared-refresh attempts, retained across process restarts."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            """SELECT created_at, completed_at FROM sync_generations
+               WHERE reason='daily-catchup' AND created_at>=?
+               ORDER BY id""",
+            (since,),
+        ).fetchall()
+    latest = rows[-1] if rows else None
+    return {
+        "attempts": len(rows),
+        "last_finished_at": str((latest["completed_at"] or latest["created_at"]) if latest else ""),
+    }
+
+
 def promote_pending_sync_generation_member(user_id: int, planned_at: str) -> int | None:
     """Bring one existing pending member forward without creating another dispatch."""
     with get_connection() as conn:

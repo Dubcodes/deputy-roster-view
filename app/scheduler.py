@@ -16,6 +16,8 @@ from .database import (
     active_scheduled_sync_generation,
     claim_sync_generation_member,
     create_sync_generation,
+    daily_shared_retry_state,
+    generation_shared_refresh_attempted,
     get_calendar_url,
     get_due_user_syncs,
     get_recent_deputy_web_captures_for_user,
@@ -28,7 +30,7 @@ from .database import (
     set_user_next_sync,
     write_sync_log,
 )
-from .deputy_web import sync_deputy_web_schedule
+from .deputy_web import shared_capture_qualification, sync_deputy_web_schedule
 from .planning_calendar import (
     queue_love_racing_after_roster_sync,
     refresh_planning_calendar,
@@ -46,7 +48,9 @@ _scheduler: BackgroundScheduler | None = None
 _last_pre_shift_keys: set[str] = set()
 _user_sync_runner_lock = threading.Lock()
 _sync_generation_plan_lock = threading.Lock()
+_deputy_capture_lock = threading.Lock()
 SHARED_CAPTURE_FRESH_MINUTES = 90
+DAILY_SHARED_MAX_ATTEMPTS = 3
 
 
 def _now(settings: Settings) -> datetime:
@@ -68,21 +72,7 @@ def _capture_payload(row: object) -> dict[str, object]:
 
 
 def _payload_has_successful_shared_capture(payload: dict[str, object]) -> bool:
-    native_ids = payload.get("native_schedule_shift_ids")
-    coverage = payload.get("management_schedule_coverage")
-    required_windows = coverage if isinstance(coverage, list) else []
-    return (
-        bool(isinstance(native_ids, list) and native_ids)
-        and bool(required_windows)
-        and all(
-            isinstance(item, dict) and str(item.get("status") or "") == "complete"
-            for item in required_windows
-        )
-        and any(
-            isinstance(item, dict) and int(item.get("row_count") or 0) > 0
-            for item in required_windows
-        )
-    )
+    return bool(shared_capture_qualification(payload))
 
 
 def _latest_successful_shared_capture_for_user(user_id: int) -> object | None:
@@ -109,8 +99,9 @@ def _shared_capture_after(users: list[object], since: str) -> bool:
 def _shared_proof_score(user: object) -> int:
     row = _latest_successful_shared_capture_for_user(int(user["id"]))  # type: ignore[index]
     payload = _capture_payload(row)
-    native_ids = payload.get("native_schedule_shift_ids")
-    score = len(native_ids) if isinstance(native_ids, list) else 0
+    source = shared_capture_qualification(payload)
+    ids = payload.get(f"{source}_schedule_shift_ids") if source else []
+    score = len(ids) if isinstance(ids, list) else 0
     if not _payload_has_successful_shared_capture(payload):
         score = 0
     return score
@@ -156,6 +147,18 @@ def ensure_daily_sync(settings: Settings | None = None, now: datetime | None = N
         return {"planned": 0, "reason": "no users with saved Deputy credentials", "target": target.isoformat()}
     if _daily_shared_target_satisfied(settings, users, current):
         return {"planned": 0, "reason": "daily target satisfied", "target": target.isoformat(), "satisfied": True}
+    retry_state = daily_shared_retry_state(target.isoformat())
+    attempts = int(retry_state["attempts"] or 0)
+    if attempts >= DAILY_SHARED_MAX_ATTEMPTS:
+        return {"planned": 0, "reason": "daily shared recovery limit reached", "target": target.isoformat(), "attempts": attempts}
+    if attempts:
+        try:
+            last_finished = datetime.fromisoformat(str(retry_state["last_finished_at"])).astimezone(settings.timezone)
+        except (TypeError, ValueError):
+            last_finished = current
+        retry_at = last_finished + timedelta(minutes=15 * (2 ** (attempts - 1)))
+        if current < retry_at:
+            return {"planned": 0, "reason": "daily shared recovery pending", "target": target.isoformat(), "attempts": attempts, "retry_at": retry_at.isoformat()}
     existing = active_scheduled_sync_generation()
     if existing:
         return {
@@ -369,15 +372,18 @@ def run_due_user_syncs(settings: Settings | None = None) -> dict[str, object]:
                 continue
             try:
                 generation_users = list(list_syncable_app_users())
-                include_shared = not _shared_capture_after(
+                shared_ready = _shared_capture_after(
                     generation_users,
                     str(generation["created_at"] or started_at),
                 )
+                shared_attempted = generation_shared_refresh_attempted(int(generation["generation_id"]), user_id)
+                include_shared = not shared_ready and not shared_attempted
                 summary = sync_roster_sources(
                     settings,
                     user_id=user_id,
                     include_shared=include_shared,
-                    shared_reused=not include_shared,
+                    shared_reused=shared_ready,
+                    shared_deferred=not shared_ready and shared_attempted,
                 )
                 summary_status = str(summary.get("status") or "error")
                 status = summary_status if summary_status in {"ok", "partial"} else "error"
@@ -410,6 +416,7 @@ def sync_roster_sources(
     *,
     include_shared: bool | None = None,
     shared_reused: bool = False,
+    shared_deferred: bool = False,
 ) -> dict[str, object]:
     settings = settings or get_settings()
     runtime_settings = settings
@@ -437,14 +444,26 @@ def sync_roster_sources(
             "saved_schedule_rows": 0,
             "payload": {},
         }
+    elif not _deputy_capture_lock.acquire(blocking=False):
+        web_result = {
+            "status": "skipped",
+            "message": "Another Deputy capture is already running; retained roster evidence was not changed.",
+            "saved_own_shift_rows": 0,
+            "saved_schedule_rows": 0,
+            "payload": {},
+        }
     else:
-        web_result = sync_deputy_web_schedule(
-            runtime_settings,
-            owner_user_id=user_id,
-            include_shared=bool(include_shared),
-            include_personal=True,
-        )
-        web_result["shared_capture_reused"] = bool(shared_reused)
+        try:
+            web_result = sync_deputy_web_schedule(
+                runtime_settings,
+                owner_user_id=user_id,
+                include_shared=bool(include_shared),
+                include_personal=True,
+            )
+        finally:
+            _deputy_capture_lock.release()
+    web_result["shared_capture_reused"] = bool(shared_reused)
+    web_result["shared_capture_deferred"] = bool(shared_deferred)
 
     calendar_result = _skipped_calendar_result("iCal backup feed is not configured.")
     calendar_settings = runtime_settings if user_id is not None else settings
@@ -508,8 +527,8 @@ def sync_summary_message(summary: dict[str, object]) -> str:
         parts.append(str(calendar_result.get("message") or "iCal sync failed."))
 
     if web_result.get("status") == "ok":
+        payload = web_result.get("payload") if isinstance(web_result.get("payload"), dict) else {}
         if web_result.get("shared_capture_reused"):
-            payload = web_result.get("payload") if isinstance(web_result.get("payload"), dict) else {}
             if payload.get("personal_capture_success") is not False:
                 parts.append("Personal roster: refreshed.")
             parts.append("Shared crew schedule: reused from a fresh shared capture.")
@@ -519,6 +538,15 @@ def sync_summary_message(summary: dict[str, object]) -> str:
                 f"{web_result.get('saved_own_shift_rows', 0)} roster rows and "
                 f"{web_result.get('saved_schedule_rows', 0)} schedule rows."
             )
+        if web_result.get("shared_capture_deferred"):
+            parts.append("Shared crew schedule: awaiting bounded recovery; last known crew remains visible.")
+        elif payload.get("shared_capture_success"):
+            source = str(payload.get("shared_capture_source") or "")
+            native_status = str(payload.get("native_endpoint_status") or "")
+            detail = " via direct schedule coverage" if source == "direct" else ""
+            if native_status == "forbidden":
+                detail += " (native enrichment unavailable)"
+            parts.append("Shared crew schedule: refreshed" + detail + ".")
     elif web_result.get("status") == "skipped":
         parts.append(str(web_result.get("message") or "Deputy web capture skipped."))
     elif web_result:
@@ -546,18 +574,9 @@ def _combined_sync_status(calendar_result: dict[str, object], web_result: dict[s
             personal_only = str(payload.get("capture_scope") or "") == "personal_only"
             if personal_only:
                 if not web_result.get("shared_capture_reused"):
-                    return "error"
+                    return "partial" if web_result.get("shared_capture_deferred") else "error"
             else:
-                direct_coverage = payload.get("direct_schedule_coverage")
-                if direct_coverage is not None:
-                    if not coverage_complete(direct_coverage):
-                        return "partial"
-                elif not payload.get("schedule_coverage"):
-                    return "partial"
-                management_coverage = payload.get("management_schedule_coverage")
-                if management_coverage is not None and not coverage_complete(management_coverage):
-                    return "partial"
-                if payload.get("shared_capture_success") is False:
+                if not _payload_has_successful_shared_capture(payload):
                     return "partial"
             personal_health = payload.get("personal_capture_success")
             if str(payload.get("capture_scope") or "") != "shared_only":
@@ -567,7 +586,7 @@ def _combined_sync_status(calendar_result: dict[str, object], web_result: dict[s
             if personal_health is not True and own_coverage and not coverage_complete(own_coverage):
                 return "partial"
             if any(
-                str(item.get("status") or "") != "complete"
+                str(item.get("status") or "") not in {"complete", "unavailable"}
                 for item in payload.get("travel_schedule_coverage") or []
                 if isinstance(item, dict)
             ):

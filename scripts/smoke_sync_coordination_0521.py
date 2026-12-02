@@ -43,9 +43,11 @@ def main() -> None:
         save_deputy_web_schedule,
     )
     from app.deputy_web import (
+        _login_page_state,
         _is_successful_personal_shift_response,
         _personal_endpoint_forbidden,
         _personal_expansion_start,
+        shared_capture_qualification,
     )
     import app.scheduler as scheduler
 
@@ -92,6 +94,9 @@ def main() -> None:
         hour=0, minute=0, second=0, microsecond=0
     )
     assert expansion_start > page_end
+    assert _login_page_state("https://sso.example.test/authorize", "", email_visible=False, password_visible=False) == "redirecting"
+    assert _login_page_state("https://example.test/login", "Verification code", email_visible=False, password_visible=False) == "mfa_or_sso"
+    assert _login_page_state("https://example.test/app", "", email_visible=False, password_visible=False) == "authenticated"
 
     personal_row = {
         "id": 91001,
@@ -209,6 +214,19 @@ def main() -> None:
             "management_schedule_coverage": [{"status": "partial", "row_count": 1}],
         },
     }) == "partial"
+
+    direct_after_native_403 = {
+        "capture_scope": "shared_and_personal",
+        "native_schedule_shift_ids": [],
+        "management_schedule_coverage": [{"status": "partial", "row_count": 0}],
+        "native_endpoint_status": "forbidden",
+        "direct_schedule_shift_ids": [42],
+        "direct_schedule_coverage": [{"status": "complete", "row_count": 1}],
+        "travel_schedule_coverage": [{"status": "complete", "row_count": 0}],
+    }
+    assert shared_capture_qualification(direct_after_native_403) == "direct"
+    assert scheduler._payload_has_successful_shared_capture(direct_after_native_403)
+    assert scheduler._combined_sync_status({}, {"status": "ok", "payload": direct_after_native_403}) == "ok"
     assert scheduler._combined_sync_status({}, {"status": "login_failed", "payload": {}}) == "error"
     assert scheduler._combined_sync_status({}, {
         "status": "ok",
@@ -225,10 +243,11 @@ def main() -> None:
             {"status": "partial", "row_count": 0},
         ],
         "direct_schedule_coverage": [{"status": "complete"}],
+        "travel_schedule_coverage": [{"status": "partial"}],
     }
     assert not scheduler._payload_has_successful_shared_capture(partial_shared), (
         "One successful native week must not hide incomplete required shared coverage, "
-        "even when direct coverage is complete for its narrower authority."
+        "when Travel coverage is incomplete."
     )
 
     notice_user = {
@@ -313,6 +332,7 @@ def main() -> None:
             "active_scheduled_sync_generation",
             "plan_staggered_user_syncs",
             "list_syncable_app_users",
+            "daily_shared_retry_state",
         )
     }
     daily_plans: list[tuple[str, datetime]] = []
@@ -323,6 +343,12 @@ def main() -> None:
         scheduler.plan_staggered_user_syncs = lambda _settings, *, reason, start_at=None: (
             daily_plans.append((reason, start_at)) or {"planned": 2, "reason": reason}
         )
+        retry_attempts = 0
+        retry_finished_at = target_at.isoformat()
+        scheduler.daily_shared_retry_state = lambda _since: {
+            "attempts": retry_attempts,
+            "last_finished_at": retry_finished_at,
+        }
         overlap = scheduler.ensure_daily_sync(target_settings, target_at)
         assert overlap["coalesced"] is True and daily_plans == []
 
@@ -337,14 +363,19 @@ def main() -> None:
         assert daily_plans == [("daily-catchup", target_at)]
 
         daily_plans.clear()
+        retry_attempts = 1
         catchup = scheduler.ensure_daily_sync(target_settings, target_at + timedelta(minutes=10))
-        assert catchup["planned"] == 2
-        assert daily_plans == [("daily-catchup", target_at + timedelta(minutes=10))]
+        assert catchup["reason"] == "daily shared recovery pending"
+        assert daily_plans == []
+
+        restart = scheduler.ensure_daily_sync(target_settings, target_at + timedelta(minutes=15))
+        assert restart["planned"] == 2
+        assert daily_plans == [("daily-catchup", target_at + timedelta(minutes=15))]
 
         daily_plans.clear()
-        restart = scheduler.ensure_daily_sync(target_settings, target_at + timedelta(hours=1))
-        assert restart["planned"] == 2
-        assert daily_plans == [("daily-catchup", target_at + timedelta(hours=1))]
+        retry_attempts = 3
+        assert scheduler.ensure_daily_sync(target_settings, target_at + timedelta(hours=1))["reason"] == "daily shared recovery limit reached"
+        assert daily_plans == []
 
         daily_plans.clear()
         scheduler._daily_shared_target_satisfied = lambda *_args, **_kwargs: True
@@ -369,10 +400,12 @@ def main() -> None:
             "mark_sync_generation_member",
             "list_syncable_app_users",
             "_shared_capture_after",
+            "generation_shared_refresh_attempted",
         )
     }
-    calls: list[tuple[int, bool, bool]] = []
+    calls: list[tuple[int, bool, bool, bool]] = []
     shared_done = False
+    shared_attempted = False
     fake_users = [{"id": 2}, {"id": 1}]
     try:
         scheduler.get_due_user_syncs = lambda _now, limit=1: fake_users[:limit]
@@ -390,14 +423,16 @@ def main() -> None:
         def shared_after(_users: list[object], _since: str) -> bool:
             return shared_done
 
-        def fake_sync(_settings: object, user_id: int | None = None, *, include_shared: bool | None = None, shared_reused: bool = False) -> dict[str, object]:
-            nonlocal shared_done
-            calls.append((int(user_id or 0), bool(include_shared), shared_reused))
+        def fake_sync(_settings: object, user_id: int | None = None, *, include_shared: bool | None = None, shared_reused: bool = False, shared_deferred: bool = False) -> dict[str, object]:
+            nonlocal shared_done, shared_attempted
+            calls.append((int(user_id or 0), bool(include_shared), shared_reused, shared_deferred))
             if include_shared:
+                shared_attempted = True
                 shared_done = True
             return {"status": "partial", "calendar": {}, "web": {}}
 
         scheduler._shared_capture_after = shared_after
+        scheduler.generation_shared_refresh_attempted = lambda *_args: shared_attempted
         scheduler.sync_roster_sources = fake_sync
         fake_settings = SimpleNamespace(
             timezone=ZoneInfo("Pacific/Auckland"),
@@ -408,16 +443,25 @@ def main() -> None:
         )
         result = scheduler.run_due_user_syncs(fake_settings)
         assert result["count"] == 2
-        assert calls == [(2, True, False), (1, False, True)]
-        assert {user_id for user_id, _shared, _reused in calls} == {1, 2}
+        assert calls == [(2, True, False, False), (1, False, True, False)]
+        assert {user_id for user_id, _shared, _reused, _deferred in calls} == {1, 2}
 
         # When the first account cannot prove shared acquisition, the next
-        # member safely gets one full fallback rather than assuming coverage.
+        # member retains its personal refresh while the next persisted recovery
+        # generation (not another account in this generation) owns shared retry.
         calls.clear()
         shared_done = False
+        shared_attempted = False
+        def failed_shared_sync(_settings: object, user_id: int | None = None, *, include_shared: bool | None = None, shared_reused: bool = False, shared_deferred: bool = False) -> dict[str, object]:
+            nonlocal shared_attempted
+            calls.append((int(user_id or 0), bool(include_shared), shared_reused, shared_deferred))
+            if include_shared:
+                shared_attempted = True
+            return {"status": "partial", "calendar": {}, "web": {}}
+        scheduler.sync_roster_sources = failed_shared_sync
         scheduler._shared_capture_after = lambda _users, _since: False
         scheduler.run_due_user_syncs(fake_settings)
-        assert calls == [(2, True, False), (1, True, False)]
+        assert calls == [(2, True, False, False), (1, False, False, True)]
     finally:
         for name, value in original.items():
             setattr(scheduler, name, value)
@@ -455,6 +499,13 @@ def main() -> None:
         manual = scheduler.sync_roster_sources(fake_settings, user_id=1)
         assert manual["status"] == "ok"
         assert manual_calls == [(1, False, True)]
+        assert scheduler._deputy_capture_lock.acquire(blocking=False)
+        try:
+            overlapping = scheduler.sync_roster_sources(fake_settings, user_id=1, include_shared=False)
+        finally:
+            scheduler._deputy_capture_lock.release()
+        assert overlapping["web"]["status"] == "skipped"
+        assert manual_calls == [(1, False, True)], "A second browser capture must not overlap the first."
     finally:
         scheduler.list_syncable_app_users = original_users
         scheduler.settings_for_user = original_settings_for_user
@@ -521,7 +572,7 @@ def main() -> None:
         shared_ready = False
         def scale_shared_after(_users: list[object], _since: str) -> bool:
             return shared_ready
-        def scale_sync(_settings: object, user_id: int | None = None, *, include_shared: bool | None = None, shared_reused: bool = False) -> dict[str, object]:
+        def scale_sync(_settings: object, user_id: int | None = None, *, include_shared: bool | None = None, shared_reused: bool = False, shared_deferred: bool = False) -> dict[str, object]:
             nonlocal shared_ready
             calls.append((int(user_id or 0), bool(include_shared), shared_reused))
             if include_shared:

@@ -123,6 +123,58 @@ def _login_problem_message(page_text: str) -> str:
     return "Deputy is still showing the login form after submitting credentials. Check the saved Deputy email/password, or whether this account needs MFA/SSO."
 
 
+def _login_page_state(url: str, page_text: str, *, email_visible: bool, password_visible: bool) -> str:
+    """Classify the visible login state without assuming a submitted locator survives."""
+    safe_text = _safe_visible_text(page_text)
+    if MFA_OR_SSO_RE.search(safe_text):
+        return "mfa_or_sso"
+    if LOGIN_ERROR_RE.search(safe_text):
+        return "rejected"
+    if password_visible:
+        return "password"
+    if email_visible:
+        return "email"
+    if LOGIN_DIAGNOSTIC_URL_RE.search(url):
+        return "redirecting"
+    return "authenticated"
+
+
+def shared_capture_qualification(payload: dict[str, object]) -> str:
+    """Return the authoritative shared source, or an empty string when incomplete.
+
+    Native getRosters enriches positive evidence, but a complete direct schedule
+    plus its Travel scope remains independently authoritative for shared coverage.
+    """
+    def coverage_complete(rows: object, *, allow_unavailable: bool = False) -> bool:
+        allowed = {"complete"}
+        if allow_unavailable:
+            allowed.add("unavailable")
+        return isinstance(rows, list) and bool(rows) and all(
+            isinstance(item, dict) and str(item.get("status") or "") in allowed
+            for item in rows
+        )
+
+    native_ids = payload.get("native_schedule_shift_ids")
+    native_coverage = payload.get("management_schedule_coverage")
+    if (
+        isinstance(native_ids, list)
+        and native_ids
+        and coverage_complete(native_coverage)
+        and isinstance(native_coverage, list)
+        and any(isinstance(item, dict) and int(item.get("row_count") or 0) > 0 for item in native_coverage)
+    ):
+        return "native"
+    direct_ids = payload.get("direct_schedule_shift_ids")
+    if (
+        isinstance(direct_ids, list)
+        and direct_ids
+        and coverage_complete(payload.get("direct_schedule_coverage"))
+        and coverage_complete(payload.get("travel_schedule_coverage"), allow_unavailable=True)
+    ):
+        return "direct"
+    return ""
+
+
 def _clean_url(value: str) -> str:
     parsed = urlsplit(value)
     query_items = []
@@ -729,6 +781,7 @@ async def run_deputy_web_capture(
     native_schedule_response_count = 0
     native_schedule_rows_seen = 0
     native_schedule_ids: set[str] = set()
+    native_endpoint_status = "not_attempted"
     direct_schedule_ids: set[str] = set()
     personal_capture_success = False
     login_problem_message = ""
@@ -852,7 +905,17 @@ async def run_deputy_web_capture(
                         )
                     return json.dumps(snapshots, ensure_ascii=True, indent=2)
 
-                async def click_login_submit(fallback_field: Any, label: str) -> None:
+                async def login_page_state() -> str:
+                    email = await find_email_field()
+                    password = await find_password_field()
+                    return _login_page_state(
+                        page.url,
+                        await current_body_text(),
+                        email_visible=email is not None,
+                        password_visible=password is not None,
+                    )
+
+                async def click_login_submit(fallback_field: Any, label: str) -> str:
                     clicked = False
                     button_selectors = (
                         "button[type='submit']",
@@ -873,11 +936,22 @@ async def run_deputy_web_capture(
                         except Exception as exc:
                             events.append(f"Could not click Deputy login button for {label}: {redacted_text(str(exc))[:120]}.")
                     if not clicked:
-                        await fallback_field.press("Enter")
-                        events.append(f"Submitted Deputy login {label} with Enter.")
+                        state = await login_page_state()
+                        expected_state = "email" if label == "email step" else "password"
+                        if state != expected_state:
+                            events.append(
+                                f"Did not press Enter for {label}; login state changed to {state}."
+                            )
+                            return state
+                        try:
+                            await fallback_field.press("Enter")
+                            events.append(f"Submitted Deputy login {label} with Enter.")
+                        except Exception as exc:
+                            events.append(f"Could not submit Deputy login {label} with Enter: {redacted_text(str(exc))[:120]}.")
+                            return await login_page_state()
 
                     await wait_for_page_to_settle(f"Login {label}", timeout=25_000)
-                    await page.wait_for_timeout(2_000)
+                    return await login_page_state()
 
                 async def login_response_events_since(start: int) -> list[str]:
                     return login_response_events[start:]
@@ -906,6 +980,7 @@ async def run_deputy_web_capture(
                     await capture_page_text("Deputy login page before submit")
                     email_field = await find_email_field()
                     password_field = await find_password_field()
+                    email_state = "password" if password_field is not None else "email"
                     if email_field is None and password_field is None:
                         diagnostics = await login_form_diagnostics()
                         page_texts.append({"label": "Deputy login form diagnostics", "length": len(diagnostics), "text": diagnostics})
@@ -921,18 +996,30 @@ async def run_deputy_web_capture(
                             page_texts.append({"label": "Deputy login form diagnostics", "length": len(diagnostics), "text": diagnostics})
                             raise RuntimeError("Deputy login showed no visible password field.")
                         response_start = len(login_response_events)
-                        await click_login_submit(email_field, "email step")
+                        email_state = await click_login_submit(email_field, "email step")
                         await log_page_context("After email submit")
                         events.extend(await login_response_events_since(response_start))
                         password_field = await find_password_field()
 
                     if password_field is None:
                         visible_text = await current_body_text()
-                        login_problem_message_text = _login_problem_message(visible_text)
-                        diagnostics = await login_form_diagnostics()
-                        page_texts.append({"label": "Deputy login page after email submit", "length": len(visible_text), "text": _safe_visible_text(visible_text)})
-                        page_texts.append({"label": "Deputy login form diagnostics", "length": len(diagnostics), "text": diagnostics})
-                        raise RuntimeError(login_problem_message_text)
+                        if email_state == "authenticated":
+                            events.append("Deputy authenticated after the email transition.")
+                            return
+                        if email_state == "redirecting":
+                            await wait_for_page_to_settle("email transition", timeout=25_000)
+                            password_field = await find_password_field()
+                            if password_field is None and await login_page_state() == "authenticated":
+                                events.append("Deputy authenticated after the email redirect.")
+                                return
+                        if password_field is not None:
+                            pass
+                        else:
+                            login_problem_message_text = _login_problem_message(visible_text)
+                            diagnostics = await login_form_diagnostics()
+                            page_texts.append({"label": "Deputy login page after email submit", "length": len(visible_text), "text": _safe_visible_text(visible_text)})
+                            page_texts.append({"label": "Deputy login form diagnostics", "length": len(diagnostics), "text": diagnostics})
+                            raise RuntimeError(login_problem_message_text)
 
                     await password_field.fill(settings.deputy_login_password, timeout=20_000)
                     events.append("Filled Deputy login password field.")
@@ -1370,7 +1457,7 @@ async def run_deputy_web_capture(
 
                 async def capture_management_schedule_rosters() -> None:
                     """Read the observed default Schedule contract, as positive-only evidence."""
-                    nonlocal native_schedule_response_count, native_schedule_rows_seen
+                    nonlocal native_schedule_response_count, native_schedule_rows_seen, native_endpoint_status
                     start_at, end_at = schedule_capture_bounds()
                     window_start = start_at
                     rows_seen = 0
@@ -1387,6 +1474,7 @@ async def run_deputy_web_capture(
                         except Exception as exc:
                             result = {"ok": False, "status": 0, "body": None, "error": redacted_text(str(exc))[:180]}
                         body = result.get("body") if isinstance(result, dict) else None
+                        status = int(result.get("status") or 0) if isinstance(result, dict) else 0
                         valid = (
                             isinstance(result, dict)
                             and bool(result.get("ok"))
@@ -1397,6 +1485,7 @@ async def run_deputy_web_capture(
                         shifts = _extract_schedule_shifts(body) if valid else []
                         meaningful = [shift for shift in shifts if _meaningful_management_schedule_shift(shift)]
                         if valid:
+                            native_endpoint_status = "available"
                             native_schedule_response_count += 1
                             native_schedule_rows_seen += len(meaningful)
                             for shift in meaningful:
@@ -1415,6 +1504,16 @@ async def run_deputy_web_capture(
                                 f"Deterministic getRosters incomplete: {str((result or {}).get('error') or (result or {}).get('status') or 'invalid response')[:180]}."
                             ),
                         })
+                        if status in {401, 403, 429}:
+                            native_endpoint_status = "forbidden" if status in {401, 403} else "rate_limited"
+                            events.append(
+                                f"Stopped native getRosters after HTTP {status}; direct schedule coverage remains eligible."
+                            )
+                            break
+                        if status >= 500 or status == 0:
+                            native_endpoint_status = "transient_failure"
+                            events.append("Stopped native getRosters after one transient failure; direct schedule coverage remains eligible.")
+                            break
                         window_start = next_week_start
                     events.append(
                         "Deterministic getRosters covered "
@@ -1961,20 +2060,10 @@ async def run_deputy_web_capture(
             else "shared_only" if include_shared
             else "personal_only"
         ),
-        "shared_capture_success": bool(
-            include_shared
-            and extracted_schedule_shifts
-            and management_schedule_coverage
-            and all(
-                isinstance(item, dict) and str(item.get("status") or "") == "complete"
-                for item in management_schedule_coverage
-            )
-            and any(
-                isinstance(item, dict) and int(item.get("row_count") or 0) > 0
-                for item in management_schedule_coverage
-            )
-        ),
+        "native_endpoint_status": native_endpoint_status,
     }
+    payload["shared_capture_source"] = shared_capture_qualification(payload)
+    payload["shared_capture_success"] = bool(include_shared and payload["shared_capture_source"])
     if login_problem_message:
         payload["auth_status"] = "login_failed"
         return DeputyWebCaptureResult(
