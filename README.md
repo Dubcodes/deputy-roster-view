@@ -134,7 +134,7 @@ For a stable public URL, create a named Cloudflare Tunnel in Cloudflare and run 
 - A pre-shift checker runs every 10 minutes and syncs once around `EARLY_PRE_SHIFT_SYNC_HOURS`, default `12`, before the next shift.
 - It syncs again when the next shift is within `PRE_SHIFT_SYNC_MINUTES`, default `60`.
 - If that upcoming shift is marked as changed, the checker runs one more follow-up sync at `CHANGED_FOLLOWUP_SYNC_MINUTES`, default `30`.
-- For multi-user scheduled syncs, users are queued and staggered with `USER_SYNC_STAGGER_MINUTES`, default `7`, plus `USER_SYNC_JITTER_MINUTES`, default `2`.
+- For multi-user scheduled syncs, users are queued and staggered with `USER_SYNC_STAGGER_MINUTES`, default `10`, plus `USER_SYNC_JITTER_MINUTES`, default `2`.
 - `USER_SYNC_BATCH_SIZE` defaults to `1`, so only one account is captured per runner pass.
 - Deputy web capture asks for each user's own published shifts from `OWN_ROSTER_LOOKBACK_DAYS`, default `35`, days back through `OWN_ROSTER_LOOKAHEAD_DAYS`, default `56`, days forward.
 - Manual Sync my roster uses the currently logged-in user's saved Deputy login immediately.

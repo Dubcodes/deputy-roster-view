@@ -331,8 +331,8 @@ def main() -> None:
     complete_coverage = {
         "own_roster_coverage": [{"status": "complete"}],
         "direct_schedule_shift_ids": [771],
-        "direct_schedule_coverage": [{"status": "complete", "note": "All-locations schedule capture completed."}],
-        "travel_schedule_coverage": [{"status": "complete"}],
+        "direct_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete", "note": "All-locations schedule capture completed."}],
+        "travel_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete"}],
     }
     assert _combined_sync_status({}, {"status": "ok", "payload": complete_coverage}) == "ok"
     assert _combined_sync_status({}, {"status": "ok", "payload": {
@@ -349,7 +349,7 @@ def main() -> None:
     }}) == "partial", "A failed own-roster window must make sync health partial."
     assert _combined_sync_status({}, {"status": "ok", "payload": {
         **complete_coverage,
-        "direct_schedule_coverage": [{"status": "complete", "note": "Selected-location fallback completed."}],
+        "direct_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete", "note": "Selected-location fallback completed."}],
     }}) == "ok", "A fully recovered selected-location fallback must not leave sync health partial."
     assert _combined_sync_status({}, {"status": "ok", "payload": {
         **complete_coverage,

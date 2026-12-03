@@ -86,7 +86,7 @@ Background jobs should prioritize upcoming days with missing or partial crew dat
 
 Daily and pre-shift sync triggers should plan per-user windows, not run every account immediately. Current defaults:
 
-- `USER_SYNC_STAGGER_MINUTES=7`
+- `USER_SYNC_STAGGER_MINUTES=10`
 - `USER_SYNC_JITTER_MINUTES=2`
 - `USER_SYNC_BATCH_SIZE=1`
 

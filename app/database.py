@@ -646,6 +646,7 @@ def init_db(settings: Settings | None = None) -> None:
                 reason TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 completed_at TEXT,
+                shared_attempted_at TEXT,
                 status TEXT NOT NULL DEFAULT 'pending',
                 superseded_by_generation_id INTEGER,
                 FOREIGN KEY (superseded_by_generation_id) REFERENCES sync_generations(id)
@@ -1322,6 +1323,7 @@ def init_db(settings: Settings | None = None) -> None:
             (DEFAULT_CREW_POOL_NAME, now, now),
         )
         _ensure_column(conn, "shifts", "source_link", "TEXT")
+        _ensure_column(conn, "sync_generations", "shared_attempted_at", "TEXT")
         _ensure_column(conn, "shifts", "source_status", "TEXT")
         _ensure_column(conn, "shifts", "owner_user_id", "INTEGER")
         _ensure_column(conn, "shifts", "missing_capture_count", "INTEGER DEFAULT 0")
@@ -2941,16 +2943,24 @@ def active_sync_generation_for_user(user_id: int) -> sqlite3.Row | None:
         ).fetchone()
 
 
-def generation_shared_refresh_attempted(generation_id: int, user_id: int) -> bool:
-    """A generation gets one shared attempt; recovery is a later generation."""
+def generation_shared_refresh_attempted(generation_id: int) -> bool:
+    """True only after this generation actually invoked a shared capture."""
     with get_connection() as conn:
         row = conn.execute(
-            """SELECT 1 FROM sync_generation_members
-               WHERE generation_id=? AND user_id<>? AND status IN ('success','partial','error')
-               LIMIT 1""",
-            (generation_id, user_id),
+            "SELECT shared_attempted_at FROM sync_generations WHERE id=?",
+            (generation_id,),
         ).fetchone()
-    return row is not None
+    return bool(row and row["shared_attempted_at"])
+
+
+def mark_generation_shared_refresh_attempted(generation_id: int, attempted_at: str) -> bool:
+    """Durably claim the one actual shared browser attempt for a generation."""
+    with get_connection() as conn:
+        changed = conn.execute(
+            "UPDATE sync_generations SET shared_attempted_at=? WHERE id=? AND shared_attempted_at IS NULL",
+            (attempted_at, generation_id),
+        ).rowcount
+    return bool(changed)
 
 
 def daily_shared_retry_state(since: str) -> dict[str, object]:

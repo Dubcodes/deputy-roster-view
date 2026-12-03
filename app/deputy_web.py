@@ -136,7 +136,7 @@ def _login_page_state(url: str, page_text: str, *, email_visible: bool, password
         return "email"
     if LOGIN_DIAGNOSTIC_URL_RE.search(url):
         return "redirecting"
-    return "authenticated"
+    return "unknown"
 
 
 def shared_capture_qualification(payload: dict[str, object]) -> str:
@@ -145,31 +145,43 @@ def shared_capture_qualification(payload: dict[str, object]) -> str:
     Native getRosters enriches positive evidence, but a complete direct schedule
     plus its Travel scope remains independently authoritative for shared coverage.
     """
-    def coverage_complete(rows: object, *, allow_unavailable: bool = False) -> bool:
-        allowed = {"complete"}
-        if allow_unavailable:
-            allowed.add("unavailable")
-        return isinstance(rows, list) and bool(rows) and all(
-            isinstance(item, dict) and str(item.get("status") or "") in allowed
-            for item in rows
-        )
+    def complete_windows(rows: object) -> set[tuple[str, str]] | None:
+        if not isinstance(rows, list) or not rows:
+            return None
+        windows: set[tuple[str, str]] = set()
+        for item in rows:
+            if not isinstance(item, dict) or str(item.get("status") or "") != "complete":
+                return None
+            start = str(item.get("start_date") or "")[:10]
+            end = str(item.get("end_date") or "")[:10]
+            if not start or not end:
+                return None
+            windows.add((start, end))
+        return windows or None
 
     native_ids = payload.get("native_schedule_shift_ids")
     native_coverage = payload.get("management_schedule_coverage")
+    native_windows = complete_windows(native_coverage)
+    direct_coverage = payload.get("direct_schedule_coverage")
+    travel_coverage = payload.get("travel_schedule_coverage")
+    direct_windows = complete_windows(direct_coverage)
+    travel_windows = complete_windows(travel_coverage)
+    direct_required = isinstance(direct_coverage, list) and bool(direct_coverage)
+    direct_complete = bool(direct_windows and travel_windows and direct_windows == travel_windows)
     if (
         isinstance(native_ids, list)
         and native_ids
-        and coverage_complete(native_coverage)
+        and native_windows
         and isinstance(native_coverage, list)
         and any(isinstance(item, dict) and int(item.get("row_count") or 0) > 0 for item in native_coverage)
+        and (not direct_required or direct_complete)
     ):
         return "native"
     direct_ids = payload.get("direct_schedule_shift_ids")
     if (
         isinstance(direct_ids, list)
         and direct_ids
-        and coverage_complete(payload.get("direct_schedule_coverage"))
-        and coverage_complete(payload.get("travel_schedule_coverage"), allow_unavailable=True)
+        and direct_complete
     ):
         return "direct"
     return ""

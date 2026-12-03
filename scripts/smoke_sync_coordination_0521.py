@@ -96,7 +96,7 @@ def main() -> None:
     assert expansion_start > page_end
     assert _login_page_state("https://sso.example.test/authorize", "", email_visible=False, password_visible=False) == "redirecting"
     assert _login_page_state("https://example.test/login", "Verification code", email_visible=False, password_visible=False) == "mfa_or_sso"
-    assert _login_page_state("https://example.test/app", "", email_visible=False, password_visible=False) == "authenticated"
+    assert _login_page_state("https://example.test/app", "", email_visible=False, password_visible=False) == "unknown"
 
     personal_row = {
         "id": 91001,
@@ -154,8 +154,9 @@ def main() -> None:
         "capture_scope": "shared_and_personal",
         "shared_capture_success": True,
         "native_schedule_shift_ids": [1],
-        "management_schedule_coverage": [{"status": "complete", "row_count": 1}],
-        "direct_schedule_coverage": [{"status": "complete"}],
+        "management_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete", "row_count": 1}],
+        "direct_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete"}],
+        "travel_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete"}],
         "own_roster_coverage": [{"status": "partial", "records_returned": 1}],
         "personal_capture_success": True,
     }
@@ -218,15 +219,26 @@ def main() -> None:
     direct_after_native_403 = {
         "capture_scope": "shared_and_personal",
         "native_schedule_shift_ids": [],
-        "management_schedule_coverage": [{"status": "partial", "row_count": 0}],
+        "management_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "partial", "row_count": 0}],
         "native_endpoint_status": "forbidden",
         "direct_schedule_shift_ids": [42],
-        "direct_schedule_coverage": [{"status": "complete", "row_count": 1}],
-        "travel_schedule_coverage": [{"status": "complete", "row_count": 0}],
+        "direct_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete", "row_count": 1}],
+        "travel_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete", "row_count": 0}],
     }
     assert shared_capture_qualification(direct_after_native_403) == "direct"
     assert scheduler._payload_has_successful_shared_capture(direct_after_native_403)
     assert scheduler._combined_sync_status({}, {"status": "ok", "payload": direct_after_native_403}) == "ok"
+    native_complete_direct_partial = {
+        "native_schedule_shift_ids": [1],
+        "management_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete", "row_count": 1}],
+        "direct_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "partial"}],
+        "travel_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete"}],
+    }
+    assert not shared_capture_qualification(native_complete_direct_partial)
+    unavailable_travel = {**direct_after_native_403, "travel_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "unavailable"}]}
+    assert not shared_capture_qualification(unavailable_travel)
+    missing_week = {**direct_after_native_403, "travel_schedule_coverage": [{"start_date": "2026-09-08", "end_date": "2026-09-14", "status": "complete"}]}
+    assert not shared_capture_qualification(missing_week)
     assert scheduler._combined_sync_status({}, {"status": "login_failed", "payload": {}}) == "error"
     assert scheduler._combined_sync_status({}, {
         "status": "ok",
@@ -239,11 +251,11 @@ def main() -> None:
         "shared_capture_success": True,
         "native_schedule_shift_ids": [1, 2],
         "management_schedule_coverage": [
-            {"status": "complete", "row_count": 100},
-            {"status": "partial", "row_count": 0},
+            {"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete", "row_count": 100},
+            {"start_date": "2026-09-08", "end_date": "2026-09-14", "status": "partial", "row_count": 0},
         ],
-        "direct_schedule_coverage": [{"status": "complete"}],
-        "travel_schedule_coverage": [{"status": "partial"}],
+        "direct_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete"}],
+        "travel_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "partial"}],
     }
     assert not scheduler._payload_has_successful_shared_capture(partial_shared), (
         "One successful native week must not hide incomplete required shared coverage, "
@@ -263,7 +275,7 @@ def main() -> None:
         "capture_scope": "shared_and_personal",
         "shared_capture_success": True,
         "native_schedule_shift_ids": list(range(100)),
-        "management_schedule_coverage": [{"status": "complete", "row_count": 100}],
+        "management_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete", "row_count": 100}],
     }
     save_deputy_web_capture_diagnostic(
         owner_user_id=2,
@@ -423,10 +435,11 @@ def main() -> None:
         def shared_after(_users: list[object], _since: str) -> bool:
             return shared_done
 
-        def fake_sync(_settings: object, user_id: int | None = None, *, include_shared: bool | None = None, shared_reused: bool = False, shared_deferred: bool = False) -> dict[str, object]:
+        def fake_sync(_settings: object, user_id: int | None = None, *, include_shared: bool | None = None, shared_reused: bool = False, shared_deferred: bool = False, shared_attempted_hook: object | None = None) -> dict[str, object]:
             nonlocal shared_done, shared_attempted
             calls.append((int(user_id or 0), bool(include_shared), shared_reused, shared_deferred))
             if include_shared:
+                if callable(shared_attempted_hook): shared_attempted_hook()
                 shared_attempted = True
                 shared_done = True
             return {"status": "partial", "calendar": {}, "web": {}}
@@ -452,10 +465,11 @@ def main() -> None:
         calls.clear()
         shared_done = False
         shared_attempted = False
-        def failed_shared_sync(_settings: object, user_id: int | None = None, *, include_shared: bool | None = None, shared_reused: bool = False, shared_deferred: bool = False) -> dict[str, object]:
+        def failed_shared_sync(_settings: object, user_id: int | None = None, *, include_shared: bool | None = None, shared_reused: bool = False, shared_deferred: bool = False, shared_attempted_hook: object | None = None) -> dict[str, object]:
             nonlocal shared_attempted
             calls.append((int(user_id or 0), bool(include_shared), shared_reused, shared_deferred))
             if include_shared:
+                if callable(shared_attempted_hook): shared_attempted_hook()
                 shared_attempted = True
             return {"status": "partial", "calendar": {}, "web": {}}
         scheduler.sync_roster_sources = failed_shared_sync
@@ -505,6 +519,7 @@ def main() -> None:
         finally:
             scheduler._deputy_capture_lock.release()
         assert overlapping["web"]["status"] == "skipped"
+        assert overlapping["status"] == "partial", "A skipped Deputy capture cannot be reported as successful via iCal."
         assert manual_calls == [(1, False, True)], "A second browser capture must not overlap the first."
     finally:
         scheduler.list_syncable_app_users = original_users
@@ -561,7 +576,7 @@ def main() -> None:
                 )
     scale_users = [row for row in list_syncable_app_users() if 10 <= int(row["id"]) <= 16]
     assert [int(row["id"]) for row in scale_users] == [10, 11, 12, 13, 14, 15]
-    scale_settings = SimpleNamespace(timezone=ZoneInfo("Pacific/Auckland"), user_sync_batch_size=1, user_sync_stagger_minutes=7, user_sync_jitter_minutes=0, sync_at_hour=23)
+    scale_settings = SimpleNamespace(timezone=ZoneInfo("Pacific/Auckland"), user_sync_batch_size=1, user_sync_stagger_minutes=10, user_sync_jitter_minutes=0, sync_at_hour=23)
     original_scale = {name: getattr(scheduler, name) for name in ("ensure_daily_sync", "sync_roster_sources", "_shared_capture_after", "_now")}
     try:
         run_at = now + timedelta(days=30)
@@ -572,7 +587,7 @@ def main() -> None:
         shared_ready = False
         def scale_shared_after(_users: list[object], _since: str) -> bool:
             return shared_ready
-        def scale_sync(_settings: object, user_id: int | None = None, *, include_shared: bool | None = None, shared_reused: bool = False, shared_deferred: bool = False) -> dict[str, object]:
+        def scale_sync(_settings: object, user_id: int | None = None, *, include_shared: bool | None = None, shared_reused: bool = False, shared_deferred: bool = False, shared_attempted_hook: object | None = None) -> dict[str, object]:
             nonlocal shared_ready
             calls.append((int(user_id or 0), bool(include_shared), shared_reused))
             if include_shared:
@@ -581,7 +596,7 @@ def main() -> None:
         scheduler._shared_capture_after = scale_shared_after
         scheduler.sync_roster_sources = scale_sync
         plan = scheduler.plan_staggered_user_syncs(scale_settings, reason="six-user-fixture", start_at=run_at)
-        assert plan["planned"] == 6 and plan["stagger_minutes"] == 7
+        assert plan["planned"] == 6 and plan["stagger_minutes"] == 10
         clock = run_at + timedelta(hours=1)
         for _ in range(6):
             assert scheduler.run_due_user_syncs(scale_settings)["count"] == 1

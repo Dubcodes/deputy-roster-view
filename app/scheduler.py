@@ -18,6 +18,7 @@ from .database import (
     create_sync_generation,
     daily_shared_retry_state,
     generation_shared_refresh_attempted,
+    mark_generation_shared_refresh_attempted,
     get_calendar_url,
     get_due_user_syncs,
     get_recent_deputy_web_captures_for_user,
@@ -376,7 +377,8 @@ def run_due_user_syncs(settings: Settings | None = None) -> dict[str, object]:
                     generation_users,
                     str(generation["created_at"] or started_at),
                 )
-                shared_attempted = generation_shared_refresh_attempted(int(generation["generation_id"]), user_id)
+                generation_id = int(generation["generation_id"])
+                shared_attempted = generation_shared_refresh_attempted(generation_id)
                 include_shared = not shared_ready and not shared_attempted
                 summary = sync_roster_sources(
                     settings,
@@ -384,6 +386,10 @@ def run_due_user_syncs(settings: Settings | None = None) -> dict[str, object]:
                     include_shared=include_shared,
                     shared_reused=shared_ready,
                     shared_deferred=not shared_ready and shared_attempted,
+                    shared_attempted_hook=(
+                        (lambda: mark_generation_shared_refresh_attempted(generation_id, _now(settings).isoformat()))
+                        if include_shared else None
+                    ),
                 )
                 summary_status = str(summary.get("status") or "error")
                 status = summary_status if summary_status in {"ok", "partial"} else "error"
@@ -417,6 +423,7 @@ def sync_roster_sources(
     include_shared: bool | None = None,
     shared_reused: bool = False,
     shared_deferred: bool = False,
+    shared_attempted_hook: object | None = None,
 ) -> dict[str, object]:
     settings = settings or get_settings()
     runtime_settings = settings
@@ -454,6 +461,8 @@ def sync_roster_sources(
         }
     else:
         try:
+            if include_shared and callable(shared_attempted_hook):
+                shared_attempted_hook()
             web_result = sync_deputy_web_schedule(
                 runtime_settings,
                 owner_user_id=user_id,
@@ -562,6 +571,10 @@ def sync_summary_message(summary: dict[str, object]) -> str:
 
 def _combined_sync_status(calendar_result: dict[str, object], web_result: dict[str, object]) -> str:
     web_status = str(web_result.get("status") or "")
+    if web_status == "skipped":
+        # iCal may still have refreshed, but it cannot make an omitted Deputy
+        # browser capture successful. Leave the durable generation member retryable.
+        return "partial"
     if web_status == "ok":
         payload = web_result.get("payload") if isinstance(web_result.get("payload"), dict) else {}
         if payload:
