@@ -19,6 +19,7 @@ def main() -> None:
         APP_SECRET_KEY="crew-application-smoke-secret",
         SIGNUP_ENABLED="true",
         COOKIE_SECURE="false",
+        DEPUTY_WEB_URL="https://example.au.deputy.com/",
     )
 
     from fastapi.testclient import TestClient

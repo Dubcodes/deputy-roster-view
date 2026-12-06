@@ -17,6 +17,7 @@ def main() -> None:
         DATA_DIR=str(temp_dir),
         DB_PATH=str(temp_dir / "note-smoke.sqlite3"),
         APP_SECRET_KEY="note-smoke",
+        DEPUTY_WEB_URL="https://example.au.deputy.com/",
     )
     sys.path.insert(0, str(ROOT))
 
@@ -96,7 +97,6 @@ def main() -> None:
     signup = client.post(
         "/signup",
         data={
-            "deputy_web_url": "https://example.au.deputy.com/#/",
             "deputy_email": "travel@example.com",
             "deputy_password": "password",
             "pin": "1234",

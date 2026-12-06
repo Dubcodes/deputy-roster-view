@@ -25,6 +25,7 @@ def main() -> None:
         APP_SECRET_KEY="map-classification-smoke",
         SIGNUP_ENABLED="true",
         COOKIE_SECURE="false",
+        DEPUTY_WEB_URL="https://fixture.au.deputy.com/",
     )
 
     from fastapi.testclient import TestClient

@@ -20,6 +20,7 @@ def configure_test_environment() -> Path:
     os.environ["APP_SECRET_KEY"] = "route-smoke-secret"
     os.environ["SIGNUP_ENABLED"] = "true"
     os.environ["COOKIE_SECURE"] = "false"
+    os.environ["DEPUTY_WEB_URL"] = "https://fixture.au.deputy.com/"
     return temp_dir
 
 

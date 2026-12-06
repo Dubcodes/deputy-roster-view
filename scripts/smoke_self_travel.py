@@ -19,6 +19,7 @@ def main() -> None:
         APP_SECRET_KEY="self-travel-smoke-secret",
         SIGNUP_ENABLED="true",
         COOKIE_SECURE="false",
+        DEPUTY_WEB_URL="https://fixture.au.deputy.com/",
     )
 
     from fastapi.testclient import TestClient

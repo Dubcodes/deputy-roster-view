@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 tmp = Path(tempfile.mkdtemp(prefix="redeputy-security-"))
-os.environ.update({"DB_PATH": str(tmp / "security.sqlite3"), "DATA_DIR": str(tmp), "APP_SECRET_KEY": "obvious-test-key"})
+os.environ.update({"DB_PATH": str(tmp / "security.sqlite3"), "DATA_DIR": str(tmp), "APP_SECRET_KEY": "obvious-test-key", "DEPUTY_WEB_URL": "https://example.au.deputy.com/"})
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.auth import clear_login_failures, login_is_throttled, record_login_failure
@@ -153,7 +153,7 @@ same_origin = {"origin": "http://testserver"}
 cross_signup = signup_client.post("/signup", headers=cross_site, data={"deputy_email": "blocked@example.invalid", "deputy_password": "fixture-password", "pin": "1234", "pin_confirm": "1234"})
 assert cross_signup.status_code == 403 and count_app_users() == 0 and not signup_client.cookies
 first_signup = signup_client.post("/signup", headers=same_origin, data={"deputy_email": "first@example.invalid", "deputy_password": "fixture-password",
-    "deputy_web_url": "https://example.au.deputy.com/", "pin": "1234", "pin_confirm": "1234", "next_url": "/month"})
+    "pin": "1234", "pin_confirm": "1234", "next_url": "/month"})
 assert first_signup.status_code == 303 and count_app_users() == 1
 with get_connection() as conn:
     admin_id = int(conn.execute("SELECT id FROM app_users WHERE deputy_email='first@example.invalid'").fetchone()["id"])

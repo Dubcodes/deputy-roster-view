@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main() -> None:
     temporary = Path(tempfile.mkdtemp(prefix="redeputy-0527-open-positions-"))
-    os.environ.update(DATA_DIR=str(temporary), DB_PATH=str(temporary / "app.sqlite3"), APP_SECRET_KEY="open-position-smoke", SIGNUP_ENABLED="true", COOKIE_SECURE="false")
+    os.environ.update(DATA_DIR=str(temporary), DB_PATH=str(temporary / "app.sqlite3"), APP_SECRET_KEY="open-position-smoke", SIGNUP_ENABLED="true", COOKIE_SECURE="false", DEPUTY_WEB_URL="https://fixture.au.deputy.com/")
     sys.path.insert(0, str(ROOT))
     from fastapi.testclient import TestClient
     from app.database import get_connection, init_db, save_deputy_web_schedule

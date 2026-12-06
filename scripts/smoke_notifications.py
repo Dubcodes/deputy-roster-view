@@ -25,6 +25,7 @@ def main() -> None:
         APP_SECRET_KEY="notification-smoke-secret",
         SIGNUP_ENABLED="true",
         COOKIE_SECURE="false",
+        DEPUTY_WEB_URL="https://example.au.deputy.com/",
     )
 
     from fastapi.testclient import TestClient
@@ -78,7 +79,7 @@ def main() -> None:
         },
         follow_redirects=False,
     )
-    if signup.status_code != 303:
+    if signup.status_code != 303 or signup.headers.get("location") != "/month":
         raise AssertionError("Notification smoke signup failed.")
     settings = get_settings()
     with get_connection() as conn:

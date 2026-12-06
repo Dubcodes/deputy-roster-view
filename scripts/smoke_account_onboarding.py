@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -18,7 +19,7 @@ import app.account_invitations as account_invitation_module
 from app.account_invitations import activate_account_invite, account_invite_details, create_account_invite, delete_terminal_account_invite, revoke_account_invite
 from app.database import crew_picker_records, get_connection, get_deputy_user_secret, init_db, list_crew_people, list_syncable_app_users, update_deputy_user_credentials
 import app.main as main_module
-from app.main import app, infer_display_name_from_email
+from app.main import app, credential_form_values, infer_display_name_from_email
 from app.security import decrypt_text, encrypt_text, valid_re_deputy_pin
 from app.user_credentials import resolve_deputy_web_url, settings_for_user
 
@@ -41,6 +42,29 @@ admin_id = int(admin["id"])
 assert infer_display_name_from_email("first.last@company.example") == "First Last"
 assert infer_display_name_from_email("operations@company.example") == ""
 assert resolve_deputy_web_url("not a Deputy URL", "https://fixture.au.deputy.com") == "https://fixture.au.deputy.com/#/"
+assert credential_form_values({"deputy_email": "worker@example.invalid", "deputy_password": "fixture", "deputy_web_url": "   "}, "https://fixture.au.deputy.com/")[2] == "https://fixture.au.deputy.com/"
+
+# A removed/stale URL field must not block a later new user: the configured
+# shared install URL is persisted with the new credentials and login works.
+blank_url_signup = client.post("/signup", data={"deputy_email": "worker.blank@example.invalid", "deputy_password": "fixture-secret", "deputy_web_url": "   ", "pin": "2345", "pin_confirm": "2345"}, follow_redirects=False)
+assert blank_url_signup.status_code == 303 and blank_url_signup.headers["location"] == "/month"
+blank_login = client.post("/login", data={"deputy_email": "worker.blank@example.invalid", "pin": "2345"}, follow_redirects=False)
+assert blank_login.status_code == 303 and blank_login.headers["location"] == "/month"
+conflicting_url_signup = client.post("/signup", data={"deputy_email": "worker.conflict@example.invalid", "deputy_password": "fixture-secret", "deputy_web_url": "https://other.au.deputy.com/", "pin": "4567", "pin_confirm": "4567"}, follow_redirects=False)
+assert conflicting_url_signup.status_code == 303 and conflicting_url_signup.headers["location"] == "/month"
+with get_connection() as conn:
+    conflict_user = conn.execute("SELECT deputy_web_url FROM app_users WHERE deputy_email='worker.conflict@example.invalid'").fetchone()
+assert conflict_user and str(conflict_user["deputy_web_url"]).startswith("https://fixture.au.deputy.com/")
+
+# Without a shared install URL the problem is configuration, not a misleading
+# user-specific URL validation error.
+original_settings = main_module.get_settings
+main_module.get_settings = lambda: replace(original_settings(), deputy_web_url="")
+try:
+    missing_url = client.post("/signup", data={"deputy_email": "no-url@example.invalid", "deputy_password": "fixture-secret", "pin": "3456", "pin_confirm": "3456"}, follow_redirects=False)
+finally:
+    main_module.get_settings = original_settings
+assert missing_url.status_code == 303 and "Deputy+install+URL+is+not+configured" in missing_url.headers["location"]
 
 replaced_old = create_account_invite("replacement.user@company.example", "Old", admin_id)
 replaced_new = create_account_invite("replacement.user@company.example", "New", admin_id)

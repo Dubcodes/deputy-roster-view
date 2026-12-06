@@ -6128,7 +6128,9 @@ def signup_enabled() -> bool:
 def credential_form_values(form: object, default_web_url: str = "") -> tuple[str, str, str]:
     deputy_email = str(form.get("deputy_email") or "").strip().lower()
     deputy_password = str(form.get("deputy_password") or "").strip()
-    deputy_web_url = str(form.get("deputy_web_url") or default_web_url).strip()
+    # Signup no longer exposes an install URL. Strip first so a stale hidden
+    # whitespace value cannot suppress the shared configured install URL.
+    deputy_web_url = str(form.get("deputy_web_url") or "").strip() or default_web_url.strip()
     return deputy_email, deputy_password, deputy_web_url
 
 
@@ -6372,10 +6374,10 @@ async def signup_submit(request: Request, background_tasks: BackgroundTasks) -> 
     if not settings.signup_enabled and count_app_users() > 0:
         return RedirectResponse(url=notice_url("/login", "Signup is currently closed."), status_code=303)
 
-    deputy_email, deputy_password, deputy_web_url = credential_form_values(
-        form,
-        settings.deputy_web_url,
-    )
+    deputy_email, deputy_password, _submitted_web_url = credential_form_values(form)
+    # The Deputy installation is centrally configured. Never allow a removed,
+    # stale, hidden, or manipulated signup field to select a different tenant.
+    deputy_web_url = settings.deputy_web_url.strip()
     pin = str(form.get("pin") or "")
     pin_confirm = str(form.get("pin_confirm") or "")
 
@@ -6383,6 +6385,11 @@ async def signup_submit(request: Request, background_tasks: BackgroundTasks) -> 
         return RedirectResponse(url=notice_url("/signup", "Enter your Deputy email address."), status_code=303)
     if not deputy_password:
         return RedirectResponse(url=notice_url("/signup", "Enter your Deputy password."), status_code=303)
+    if not settings.deputy_web_url.strip():
+        return RedirectResponse(
+            url=notice_url("/signup", "Deputy install URL is not configured. Ask an administrator to configure the shared Deputy connection."),
+            status_code=303,
+        )
     if error := re_deputy_pin_error(pin):
         return RedirectResponse(url=notice_url("/signup", error), status_code=303)
     if pin != pin_confirm:
