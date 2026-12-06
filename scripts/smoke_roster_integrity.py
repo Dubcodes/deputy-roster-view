@@ -187,7 +187,14 @@ def main() -> None:
     with sqlite3.connect(db_path) as conn:
         assert conn.execute("SELECT active FROM deputy_schedule_observations WHERE source_shift_id=34380 AND observer_key='user:1:native_get_rosters'").fetchone() == (1,)
         assert conn.execute("SELECT 1 FROM deputy_schedule_shifts WHERE source_shift_id=34380").fetchone() is not None
-    health_payload = {"own_roster_coverage": [{"status": "complete"}], "native_schedule_shift_ids": [34380], "direct_schedule_coverage": [{"start_date": future, "end_date": future, "status": "complete"}], "travel_schedule_coverage": [{"start_date": future, "end_date": future, "status": "complete"}]}
+    health_payload = {
+        "own_roster_coverage": [{"status": "complete"}],
+        "native_schedule_shift_ids": [34380],
+        "shared_capture_expected_windows": [{"start_date": future, "end_date": future}],
+        "native_capture_expected_windows": [{"start_date": future, "end_date": future}],
+        "direct_schedule_coverage": [{"start_date": future, "end_date": future, "status": "complete"}],
+        "travel_schedule_coverage": [{"start_date": future, "end_date": future, "status": "complete"}],
+    }
     assert _combined_sync_status({}, {"status": "ok", "payload": {**health_payload, "management_schedule_coverage": [{"start_date": future, "end_date": future, "status": "complete", "row_count": 41}]}}) == "ok"
     assert _combined_sync_status({}, {"status": "ok", "payload": {**health_payload, "management_schedule_coverage": [{"status": "partial", "row_count": 0}]}}) == "partial"
 

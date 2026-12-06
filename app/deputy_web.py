@@ -145,10 +145,10 @@ def shared_capture_qualification(payload: dict[str, object]) -> str:
     Native getRosters enriches positive evidence, but a complete direct schedule
     plus its Travel scope remains independently authoritative for shared coverage.
     """
-    def complete_windows(rows: object) -> set[tuple[str, str]] | None:
+    def coverage_windows(rows: object) -> list[tuple[str, str]] | None:
         if not isinstance(rows, list) or not rows:
             return None
-        windows: set[tuple[str, str]] = set()
+        windows: list[tuple[str, str]] = []
         for item in rows:
             if not isinstance(item, dict) or str(item.get("status") or "") != "complete":
                 return None
@@ -156,22 +156,57 @@ def shared_capture_qualification(payload: dict[str, object]) -> str:
             end = str(item.get("end_date") or "")[:10]
             if not start or not end:
                 return None
-            windows.add((start, end))
+            windows.append((start, end))
         return windows or None
+
+    def expected_windows(value: object) -> list[tuple[str, str]] | None:
+        if not isinstance(value, list) or not value:
+            return None
+        windows: list[tuple[str, str]] = []
+        for item in value:
+            if not isinstance(item, dict):
+                return None
+            start = str(item.get("start_date") or "")[:10]
+            end = str(item.get("end_date") or "")[:10]
+            try:
+                start_date = datetime.fromisoformat(start).date()
+                end_date = datetime.fromisoformat(end).date()
+            except ValueError:
+                return None
+            if start_date > end_date:
+                return None
+            windows.append((start, end))
+        if len(set(windows)) != len(windows):
+            return None
+        ordered = sorted(windows)
+        for previous, current in zip(ordered, ordered[1:]):
+            if datetime.fromisoformat(previous[1]).date() + timedelta(days=1) != datetime.fromisoformat(current[0]).date():
+                return None
+        return ordered
+
+    def complete_expected_windows(rows: object, expected: object) -> bool:
+        observed = coverage_windows(rows)
+        required = expected_windows(expected)
+        if not observed or not required:
+            return False
+        return len(observed) == len(set(observed)) and sorted(observed) == required
 
     native_ids = payload.get("native_schedule_shift_ids")
     native_coverage = payload.get("management_schedule_coverage")
-    native_windows = complete_windows(native_coverage)
     direct_coverage = payload.get("direct_schedule_coverage")
     travel_coverage = payload.get("travel_schedule_coverage")
-    direct_windows = complete_windows(direct_coverage)
-    travel_windows = complete_windows(travel_coverage)
     direct_required = isinstance(direct_coverage, list) and bool(direct_coverage)
-    direct_complete = bool(direct_windows and travel_windows and direct_windows == travel_windows)
+    direct_complete = (
+        complete_expected_windows(direct_coverage, payload.get("shared_capture_expected_windows"))
+        and complete_expected_windows(travel_coverage, payload.get("shared_capture_expected_windows"))
+    )
+    native_complete = complete_expected_windows(
+        native_coverage, payload.get("native_capture_expected_windows")
+    )
     if (
         isinstance(native_ids, list)
         and native_ids
-        and native_windows
+        and native_complete
         and isinstance(native_coverage, list)
         and any(isinstance(item, dict) and int(item.get("row_count") or 0) > 0 for item in native_coverage)
         and (not direct_required or direct_complete)
@@ -1349,6 +1384,35 @@ async def run_deputy_web_capture(
                     )
                     return start_at, end_at
 
+                def schedule_capture_windows(
+                    start_at: datetime,
+                    end_at: datetime,
+                    *,
+                    native: bool = False,
+                ) -> list[dict[str, str]]:
+                    """Describe every weekly request before any shared request is made."""
+                    windows: list[dict[str, str]] = []
+                    window_start = start_at
+                    while window_start <= end_at:
+                        weekly_end = window_start + timedelta(days=6, hours=23, minutes=59, seconds=59)
+                        window_end = weekly_end if native else min(weekly_end, end_at)
+                        windows.append({
+                            "start_date": window_start.date().isoformat(),
+                            "end_date": window_end.date().isoformat(),
+                        })
+                        window_start = (weekly_end + timedelta(seconds=1)).replace(
+                            hour=0, minute=0, second=0, microsecond=0
+                        )
+                    return windows
+
+                shared_capture_start_at, shared_capture_end_at = schedule_capture_bounds()
+                shared_capture_expected_windows = schedule_capture_windows(
+                    shared_capture_start_at, shared_capture_end_at
+                )
+                native_capture_expected_windows = schedule_capture_windows(
+                    shared_capture_start_at, shared_capture_end_at, native=True
+                )
+
                 async def fetch_schedule_search(body_data: dict[str, Any]) -> dict[str, Any]:
                     return await page.evaluate(
                         """
@@ -1470,7 +1534,7 @@ async def run_deputy_web_capture(
                 async def capture_management_schedule_rosters() -> None:
                     """Read the observed default Schedule contract, as positive-only evidence."""
                     nonlocal native_schedule_response_count, native_schedule_rows_seen, native_endpoint_status
-                    start_at, end_at = schedule_capture_bounds()
+                    start_at, end_at = shared_capture_start_at, shared_capture_end_at
                     window_start = start_at
                     rows_seen = 0
                     while window_start <= end_at:
@@ -1540,7 +1604,7 @@ async def run_deputy_web_capture(
                         extracted_shifts_by_id,
                         extracted_schedule_shifts_by_id,
                     )
-                    start_at, end_at = schedule_capture_bounds()
+                    start_at, end_at = shared_capture_start_at, shared_capture_end_at
                     initial_shift_ids = set(extracted_schedule_shifts_by_id)
                     request_count = 0
                     all_request_count = 0
@@ -2049,6 +2113,8 @@ async def run_deputy_web_capture(
         "direct_schedule_coverage": direct_schedule_coverage,
         "management_schedule_coverage": management_schedule_coverage,
         "travel_schedule_coverage": travel_schedule_coverage,
+        "shared_capture_expected_windows": shared_capture_expected_windows if include_shared else [],
+        "native_capture_expected_windows": native_capture_expected_windows if include_shared else [],
         "own_roster_coverage": own_roster_coverage,
         "authenticated_employee_id": captured_employee_id,
         "personal_expansion": personal_expansion,

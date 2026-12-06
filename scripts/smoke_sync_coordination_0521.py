@@ -154,6 +154,12 @@ def main() -> None:
         "capture_scope": "shared_and_personal",
         "shared_capture_success": True,
         "native_schedule_shift_ids": [1],
+        "shared_capture_expected_windows": [
+            {"start_date": "2026-09-01", "end_date": "2026-09-07"},
+        ],
+        "native_capture_expected_windows": [
+            {"start_date": "2026-09-01", "end_date": "2026-09-07"},
+        ],
         "management_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete", "row_count": 1}],
         "direct_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete"}],
         "travel_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete"}],
@@ -222,6 +228,9 @@ def main() -> None:
         "management_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "partial", "row_count": 0}],
         "native_endpoint_status": "forbidden",
         "direct_schedule_shift_ids": [42],
+        "shared_capture_expected_windows": [
+            {"start_date": "2026-09-01", "end_date": "2026-09-07"},
+        ],
         "direct_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete", "row_count": 1}],
         "travel_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete", "row_count": 0}],
     }
@@ -239,6 +248,41 @@ def main() -> None:
     assert not shared_capture_qualification(unavailable_travel)
     missing_week = {**direct_after_native_403, "travel_schedule_coverage": [{"start_date": "2026-09-08", "end_date": "2026-09-14", "status": "complete"}]}
     assert not shared_capture_qualification(missing_week)
+    scope_start = datetime(2026, 9, 1).date()
+    nine_week_scope = [
+        {
+            "start_date": (scope_start + timedelta(days=week * 7)).isoformat(),
+            "end_date": (scope_start + timedelta(days=week * 7 + 6)).isoformat(),
+        }
+        for week in range(9)
+    ]
+    # A single successful direct/Travel week cannot stand in for the requested scope.
+    one_of_nine = {
+        **direct_after_native_403,
+        "shared_capture_expected_windows": nine_week_scope,
+    }
+    assert not shared_capture_qualification(one_of_nine)
+    all_nine = {
+        **one_of_nine,
+        "direct_schedule_coverage": [
+            {**window, "status": "complete"} for window in nine_week_scope
+        ],
+        "travel_schedule_coverage": [
+            {**window, "status": "complete"} for window in nine_week_scope
+        ],
+    }
+    assert shared_capture_qualification(all_nine) == "direct"
+    assert not shared_capture_qualification({
+        **all_nine,
+        "travel_schedule_coverage": all_nine["travel_schedule_coverage"][:-1],
+    })
+    assert not shared_capture_qualification({
+        **all_nine,
+        "direct_schedule_coverage": [
+            *all_nine["direct_schedule_coverage"],
+            all_nine["direct_schedule_coverage"][-1],
+        ],
+    })
     assert scheduler._combined_sync_status({}, {"status": "login_failed", "payload": {}}) == "error"
     assert scheduler._combined_sync_status({}, {
         "status": "ok",
@@ -275,6 +319,9 @@ def main() -> None:
         "capture_scope": "shared_and_personal",
         "shared_capture_success": True,
         "native_schedule_shift_ids": list(range(100)),
+        "native_capture_expected_windows": [
+            {"start_date": "2026-09-01", "end_date": "2026-09-07"},
+        ],
         "management_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete", "row_count": 100}],
     }
     save_deputy_web_capture_diagnostic(

@@ -32,7 +32,7 @@ Run before committing:
 
 ```powershell
 python -m py_compile app\main.py app\database.py app\deputy_web.py app\scheduler.py app\sync_ics.py app\config.py app\auth.py app\security.py app\user_credentials.py app\track_maps.py app\public_holidays.py
-git -C \\192.168.0.238\storage\projects\deputy-recalender diff --check
+git -C J:\projects\deputy-recalender diff --check
 ```
 
 ## Template Compile Check

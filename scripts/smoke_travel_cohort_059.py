@@ -331,6 +331,9 @@ def main() -> None:
     complete_coverage = {
         "own_roster_coverage": [{"status": "complete"}],
         "direct_schedule_shift_ids": [771],
+        "shared_capture_expected_windows": [
+            {"start_date": "2026-09-01", "end_date": "2026-09-07"},
+        ],
         "direct_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete", "note": "All-locations schedule capture completed."}],
         "travel_schedule_coverage": [{"start_date": "2026-09-01", "end_date": "2026-09-07", "status": "complete"}],
     }
