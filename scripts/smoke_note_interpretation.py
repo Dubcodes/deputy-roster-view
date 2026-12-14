@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -169,6 +170,32 @@ def main() -> None:
     for raw_line in travel_note.splitlines():
         if raw_line not in html:
             raise AssertionError(f"Raw Travel roster note line was not preserved: {raw_line!r}")
+
+    with sqlite3.connect(get_settings().db_path) as conn:
+        conn.execute("UPDATE crew_people SET app_user_id=? WHERE deputy_employee_id=105", (user_id,))
+        conn.execute(
+            """INSERT INTO shifts(source_uid,title,description,location,start_at,end_at,date,
+               raw_hours,paid_hours,owner_user_id,last_synced_at,source_payload)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (f"deputy-web:{user_id}:42557", "[Travel] Travel then Overnighter", "Rav91", "Travel",
+             "2026-12-15T12:00:00+13:00", "2026-12-15T17:00:00+13:00", "2026-12-15",
+             5.0, 5.0, user_id, now, json.dumps({"normalised": {
+                 "source": "deputy_web", "employee_id": 105, "area_location_id": 105,
+             }})),
+        )
+        for shift_id, employee_id, name in ((42557, 105, "Jayden-lee"), (42558, 102, "Grant Woolston")):
+            conn.execute(
+                """INSERT INTO deputy_schedule_shifts(source_shift_id,captured_at,area_name,area_location_id,
+                   employee_id,employee_name,start_at,end_at,date,duration,is_published)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,1)""",
+                (shift_id, now, "Travel then Overnighter", 105, employee_id, name,
+                 "2026-12-15T12:00:00+13:00", "2026-12-15T17:00:00+13:00", "2026-12-15", 18000),
+            )
+    personal_day = client.get("/day/2026-12-15")
+    assert personal_day.status_code == 200
+    assert re.search(r'<span>Jayden-lee</span>[^<]*(?:<small[^>]*>[^<]*</small>\s*)*</strong>\s*<span role="cell">Rav91</span>', personal_day.text)
+    assert re.search(r'<span>Grant Woolston</span>[^<]*(?:<small[^>]*>[^<]*</small>\s*)*</strong>\s*<span role="cell">-</span>', personal_day.text)
+    assert "<strong>Travel</strong><span>Rav91</span>" in personal_day.text
 
     expected_times = {
         "8.15am": "08:15",

@@ -120,6 +120,14 @@ def _person_tokens(tokens: Iterable[str]) -> list[str]:
     ]
 
 
+def standalone_vehicle_note(value: object) -> str:
+    """Accept one known vehicle identifier as the entire note."""
+    text = str(value or "").strip()
+    if VEHICLE_ALLOCATION_TOKEN_RE.fullmatch(text) or text.casefold() == "qua684":
+        return canonical_vehicle_label(text)
+    return ""
+
+
 def _truck_people(value: str) -> list[str]:
     """Accept the established short name-list grammar for generic truck notes."""
     people = _person_tokens(VEHICLE_ALLOCATION_WORD_RE.findall(value))

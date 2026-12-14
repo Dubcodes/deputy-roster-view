@@ -2597,6 +2597,9 @@ def decorate_shift(row: object) -> dict[str, object]:
     shift["current_source_notes"] = [{
         "shift_id": int(shift.get("id") or 0),
         "source_uid": str(shift.get("source_uid") or ""),
+        "deputy_employee_id": (
+            normalised_payload.get("employee_id") if normalised_payload.get("source") == "deputy_web" else None
+        ),
         "role": role_short,
         "start_at": str(shift.get("start_at") or ""),
         "end_at": str(shift.get("end_at") or ""),

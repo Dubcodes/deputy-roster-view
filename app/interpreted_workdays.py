@@ -11,6 +11,7 @@ from .roster_note_interpretation import (
     canonical_vehicle_label,
     identity_key,
     resolve_note_allocations,
+    standalone_vehicle_note,
 )
 from .travel_cohorts import is_travel_participant_cohort, travel_family_locations_match
 
@@ -112,6 +113,37 @@ def _current_vehicle_candidates(
             values.append(value)
         rows.append(row)
     return values, rows
+
+
+def _personal_vehicle_notes(
+    rows: list[dict[str, object]], person: dict[str, object],
+) -> list[dict[str, object]]:
+    owner_id = str(person.get("app_user_id") or "")
+    employee_id = str(person.get("deputy_employee_id") or "")
+    if not all(re.fullmatch(r"[1-9][0-9]*", value) for value in (owner_id, employee_id)):
+        return []
+    evidence = []
+    for row in rows:
+        notes = row.get("current_source_notes")
+        if not isinstance(notes, list):
+            normalized = _payload(row).get("normalised")
+            if not isinstance(normalized, dict) or normalized.get("source") != "deputy_web":
+                continue
+            notes = [{
+                "source_uid": row.get("source_uid"),
+                "deputy_employee_id": normalized.get("employee_id"),
+                "description": row.get("description"),
+            }]
+        for note in notes:
+            if not isinstance(note, dict) or str(note.get("deputy_employee_id") or "") != employee_id:
+                continue
+            uid = str(note.get("source_uid") or "")
+            if not re.fullmatch(rf"deputy-web:{owner_id}:[1-9][0-9]*", uid):
+                continue
+            vehicle = standalone_vehicle_note(note.get("description"))
+            if vehicle:
+                evidence.append({"source_uid": uid, "note": note["description"], "vehicle": vehicle})
+    return evidence
 
 
 def _moment(value: object) -> datetime | None:
@@ -371,6 +403,11 @@ def interpret_deputy_workdays(
         structured_values, structured_value_rows = _current_vehicle_candidates(
             evidence, target_structured, owns_raw_evidence=owns_raw_evidence,
         )
+        personal_vehicle_notes = _personal_vehicle_notes(evidence, person) if owns_raw_evidence else []
+        has_structured_vehicle = bool(structured_values)
+        structured_values = list(dict.fromkeys(
+            structured_values + [str(note["vehicle"]) for note in personal_vehicle_notes]
+        ))
         structured_vehicle = structured_values[0] if len(structured_values) == 1 else ""
         structured_conflict = len(structured_values) > 1
         resolution_people = _cohort_people(connected_structured, identities, person)
@@ -395,7 +432,7 @@ def interpret_deputy_workdays(
         vehicle_source = (
             "current_roster_note" if note_vehicle
             else "structured_deputy_conflict" if structured_conflict
-            else "structured_deputy" if structured_vehicle
+            else ("structured_deputy" if has_structured_vehicle else "personal_shift_note") if structured_vehicle
             else "current_roster_note_conflict" if note_conflict
             else prior_source
         )
@@ -433,6 +470,7 @@ def interpret_deputy_workdays(
                 "structured_values": structured_values,
                 "structured_conflict": structured_conflict,
                 "structured_rows": structured_value_rows,
+                "personal_shift_notes": personal_vehicle_notes,
                 "roster_note_conflict": note_conflict,
                 "cross_source_conflict": cross_source_conflict,
                 "cross_source_conflict_values": [structured_vehicle, note_vehicle] if cross_source_conflict else [],

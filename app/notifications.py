@@ -177,6 +177,7 @@ def _group_deputy_notification_workdays(
                     "SELECT alias FROM crew_aliases WHERE person_id=?", (person["id"],),
                 ).fetchall()
                 identity = {
+                    "app_user_id": user_id,
                     "deputy_employee_id": person["deputy_employee_id"],
                     "aliases": [person["canonical_display_name"], *(row["alias"] for row in alias_rows)],
                 }

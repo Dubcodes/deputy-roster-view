@@ -98,6 +98,42 @@ assert note_override["vehicle_conflict"] is True
 assert note_override["vehicle_conflict_values"] == ["684", "Rav91"]
 assert note_override["vehicle_evidence"]["cross_source_conflict"] is True
 
+# The personal note uses the persisted Deputy employee and account, not the
+# viewing cohort, an alias, or a shared row materialised for the same account.
+jayden_owner = {**JAYDEN, "app_user_id": 1}
+olivia_owner = {**OLIVIA, "app_user_id": 2, "aliases": ["Jayden"]}
+
+
+def personal_note(text, *, owner=1, employee=101, source="deputy_web"):
+    return {
+        **row("42557", "Travel then Overnighter", description=text),
+        "source_uid": f"deputy-web:{owner}:42557",
+        "source_payload": json.dumps({"normalised": {"source": source, "employee_id": employee}}),
+    }
+
+
+for note, expected in ((" Rav91 ", "Rav91"), ("684", "684"), ("rental", "Rental")):
+    workday = single([personal_note(note)], person_identity=jayden_owner)
+    assert (workday["vehicle"], workday["vehicle_provenance"]) == (expected, "personal_shift_note")
+for note in ("", "Rav91 or 684", "Rav91\n684", "Take Rav91 if available", "0900"):
+    assert not single([personal_note(note)], person_identity=jayden_owner)["vehicle"]
+assert not single([personal_note("Rav91", employee=102)], person_identity=jayden_owner)["vehicle"]
+assert not single([personal_note("Rav91", source="deputy_shared_effective_roster")], person_identity=jayden_owner)["vehicle"]
+assert single([personal_note("685", owner=2, employee=102)], person_identity=olivia_owner)["vehicle"] == "685"
+projected = interpret_deputy_workdays_for_people(
+    [personal_note("Rav91")], identity_records=[jayden_owner, olivia_owner],
+    raw_evidence_owner_identity=jayden_owner,
+)
+assert projected[1][0]["vehicle"] == "Rav91" and not projected[2][0]["vehicle"]
+personal_conflict = single([personal_note("Rav91")], person_identity=jayden_owner, structured_rows=[row("van", "Travel", "684")])
+assert personal_conflict["vehicle_conflict"] and not personal_conflict["vehicle"]
+assert set(personal_conflict["vehicle_conflict_values"]) == {"684", "Rav91"}
+named_wins = single(
+    [personal_note("Rav91"), row("named", "Travel", description="684 Jayden")],
+    person_identity=jayden_owner,
+)
+assert named_wins["vehicle"] == "684" and named_wins["vehicle_conflict"]
+
 # The narrow handoff exception applies only to a short vehicle lead. A long
 # Travel participant row followed by a 30-minute gap remains a distinct duty,
 # as do unrelated production rows that merely touch at a boundary.
