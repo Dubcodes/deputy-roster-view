@@ -420,6 +420,7 @@ def _schedule_state_fields(item: dict[str, Any]) -> dict[str, Any]:
         "confirmationStatus", "confirmationNote", "mealbreakDuration",
         "mealbreakSlots", "warning", "warningOverrideComment", "isOpen",
         "isPublished", "isUnpublished", "publicationStatus", "openStatus",
+        "isDeleted", "deleted", "isCancelled", "cancelled", "status", "Status",
     )
     return {
         key: _safe_json_sample(
@@ -761,6 +762,44 @@ def _personal_endpoint_forbidden(status: object) -> bool:
         return False
 
 
+def _verified_personal_window(
+    query: dict[str, str], pages: list[Any], employee: str, timezone: Any,
+) -> bool:
+    """Only an exact, unfiltered weekly published list can prove an omission."""
+    if (set(query) != {"employee", "published", "start", "end"}
+            or not employee.isdigit() or int(employee) <= 0 or query["employee"] != employee
+            or query["published"].upper() != "TRUE" or not pages):
+        return False
+    try:
+        start, end = (datetime.fromisoformat(query[key]) for key in ("start", "end"))
+        if not start.tzinfo or not end.tzinfo:
+            return False
+        start, end = start.astimezone(timezone), end.astimezone(timezone)
+        if (start.time() != datetime.min.time() or end.strftime("%H:%M:%S") != "23:59:59"
+                or not 0 <= (end.date() - start.date()).days < 7):
+            return False
+        ids = set()
+        for index, page in enumerate(pages):
+            if not _is_successful_personal_shift_response(200, page) or not page["data"]:
+                return False
+            if bool(page.get("nextCursor")) != (index + 1 < len(pages)):
+                return False
+            if any(page.get(key) for key in ("truncated", "partial", "hasMore", "nextPage")):
+                return False
+            for row in page["data"]:
+                if (not isinstance(row, dict) or str(row.get("employee")) != employee
+                        or not str(row.get("id")).isdigit() or int(row["id"]) <= 0
+                        or str(row["id"]) in ids or row.get("isPublished") is not True):
+                    return False
+                begin, finish = (datetime.fromisoformat(str(row.get(key))) for key in ("start", "end"))
+                if not start <= begin <= end or finish <= begin:
+                    return False
+                ids.add(str(row["id"]))
+        return all(int(page.get("total", len(ids))) == len(ids) for page in pages)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def _personal_expansion_start(
     requested_start: datetime,
     observed_windows: list[tuple[datetime, datetime]],
@@ -814,6 +853,7 @@ async def run_deputy_web_capture(
     travel_schedule_coverage: list[dict[str, Any]] = []
     own_roster_coverage: list[dict[str, Any]] = []
     observed_personal_windows: list[tuple[datetime, datetime]] = []
+    observing_initial_page = True
     personal_expansion = {
         "attempted_windows": 0,
         "successful_windows": 0,
@@ -1174,26 +1214,15 @@ async def run_deputy_web_capture(
                         captured_employee_id = value_text
 
                 async def capture_extended_own_roster() -> None:
+                    nonlocal observing_initial_page
+                    observing_initial_page = False
                     now = datetime.now(settings.timezone)
                     lookback_days = max(0, settings.own_roster_lookback_days)
                     lookahead_days = max(1, settings.own_roster_lookahead_days)
                     start_at = (now - timedelta(days=lookback_days)).replace(hour=0, minute=0, second=0, microsecond=0)
                     end_at = (now + timedelta(days=lookahead_days)).replace(hour=23, minute=59, second=59, microsecond=0)
                     if observed_personal_windows:
-                        observed_start = min(item[0] for item in observed_personal_windows)
-                        observed_end = max(item[1] for item in observed_personal_windows)
-                        own_roster_coverage.append({
-                            "start_date": observed_start.date().isoformat(),
-                            "end_date": observed_end.date().isoformat(),
-                            "status": "partial",
-                            "records_returned": len(extracted_shifts_by_id),
-                            "pagination_complete": False,
-                            "known_shift_ids_checked": False,
-                            "note": (
-                                "Authenticated Deputy page responses supplied positive personal evidence; "
-                                "no exact absence coverage was claimed."
-                            ),
-                        })
+                        # Each observed request has its own scope. Never join gaps between them.
                         window_start = _personal_expansion_start(start_at, observed_personal_windows)
                     else:
                         window_start = start_at
@@ -1285,7 +1314,11 @@ async def run_deputy_web_capture(
                         pages = pagination.get("pages") or []
                         request_count += max(1, len(pages))
                         status = int(pagination.get("status") or 0)
-                        complete = bool(pagination.get("complete"))
+                        complete = bool(pagination.get("complete")) and _verified_personal_window(
+                            {"employee": employee_id, "published": "TRUE",
+                             "start": window_start.isoformat(), "end": window_end.isoformat()},
+                            pages, employee_id, settings.timezone,
+                        )
                         if not pages and not complete:
                             failed_requests += 1
                             own_roster_coverage.append({
@@ -1319,7 +1352,8 @@ async def run_deputy_web_capture(
 
                         shifts: list[dict[str, Any]] = []
                         for body in pages:
-                            shifts.extend(_extract_management_shifts(body))
+                            if _is_successful_personal_shift_response(200, body):
+                                shifts.extend(_extract_management_shifts(body))
                         rows_seen += len(shifts)
                         if len(pages) > 1:
                             paged_windows += 1
@@ -1329,7 +1363,8 @@ async def run_deputy_web_capture(
                             "status": "complete" if complete else "partial",
                             "records_returned": len(shifts),
                             "pagination_complete": complete,
-                            "known_shift_ids_checked": complete,
+                            "employee_id": employee_id,
+                            "known_shift_ids_checked": False,
                             "note": (
                                 f"Completed {len(pages)} page(s)."
                                 if complete
@@ -1342,7 +1377,11 @@ async def run_deputy_web_capture(
                             shift_id = str(shift.get("id") or "")
                             if not shift_id:
                                 continue
-                            extracted_shifts_by_id[shift_id] = shift
+                            if str(shift.get("employee")) == employee_id:
+                                extracted_shifts_by_id[shift_id] = shift
+                        if _personal_endpoint_forbidden(status):
+                            personal_expansion["stopped_after_permission_failure"] = True
+                            break
                         window_start = (window_end + timedelta(seconds=1)).replace(
                             hour=0,
                             minute=0,
@@ -1903,11 +1942,18 @@ async def run_deputy_web_capture(
                             include_personal
                             and urlsplit(response_url).path.rstrip("/") == "/api/management/v2/shifts"
                         )
-                        if is_personal_shift_response and _is_successful_personal_shift_response(
+                        if observing_initial_page and is_personal_shift_response and _is_successful_personal_shift_response(
                             response.status, data
                         ):
+                            query_items = parse_qsl(urlsplit(response_url).query, keep_blank_values=True)
+                            query_params = dict(query_items)
+                            remember_employee_id(query_params.get("employee"))
+                            if not captured_employee_id or query_params.get("employee") != captured_employee_id:
+                                return
                             personal_capture_success = True
-                            query_params = dict(parse_qsl(urlsplit(response_url).query))
+                            for shift in _extract_management_shifts(data):
+                                if shift.get("id") and str(shift.get("employee")) == captured_employee_id:
+                                    extracted_shifts_by_id[str(shift["id"])] = shift
                             try:
                                 observed_start = datetime.fromisoformat(str(query_params.get("start") or ""))
                                 observed_end = datetime.fromisoformat(str(query_params.get("end") or ""))
@@ -1918,7 +1964,26 @@ async def run_deputy_web_capture(
                                     observed_start = observed_start.replace(tzinfo=settings.timezone)
                                 if observed_end.tzinfo is None:
                                     observed_end = observed_end.replace(tzinfo=settings.timezone)
+                                observed_start = observed_start.astimezone(settings.timezone)
+                                observed_end = observed_end.astimezone(settings.timezone)
                                 observed_personal_windows.append((observed_start, observed_end))
+                                verified = (
+                                    response.request.method.upper() == "GET"
+                                    and len(query_items) == len(query_params)
+                                    and _verified_personal_window(
+                                        query_params, [data], captured_employee_id, settings.timezone,
+                                    )
+                                )
+                                own_roster_coverage.append({
+                                    "start_date": observed_start.date().isoformat(),
+                                    "end_date": observed_end.date().isoformat(),
+                                    "employee_id": captured_employee_id,
+                                    "status": "complete" if verified else "partial",
+                                    "records_returned": len(data["data"]),
+                                    "pagination_complete": verified,
+                                    "known_shift_ids_checked": False,
+                                    "note": "Verified personal page." if verified else "Positive evidence only.",
+                                })
                         sample_kwargs = (
                             {
                                 "max_depth": SCHEDULE_SAMPLE_DEPTH,
@@ -1953,14 +2018,7 @@ async def run_deputy_web_capture(
                                 if shift_id:
                                     extracted_schedule_shifts_by_id[shift_id] = shift
                                     native_schedule_ids.add(shift_id)
-                        elif is_personal_shift_response:
-                            query_params = dict(parse_qsl(urlsplit(response_url).query))
-                            if _is_successful_personal_shift_response(response.status, data):
-                                remember_employee_id(query_params.get("employee"))
-                            for shift in _extract_management_shifts(data):
-                                shift_id = str(shift.get("id") or "")
-                                if shift_id:
-                                    extracted_shifts_by_id[shift_id] = shift
+
                         if "/api/management/v2/areas" in response_url:
                             query_params = dict(parse_qsl(urlsplit(response_url).query))
                             for area in _extract_area_refs(data):

@@ -6051,17 +6051,36 @@ def transfer_app_user_link(app_user_id: int, target_person_id: int) -> dict[str,
         return _rebuild_workday_visibility_conn(conn)
 
 
+# Old locks promoted even cancelled evidence. Never use those records as
+# positive crew or identity evidence. Legacy non-web identity records may
+# have no corresponding shift.
+_ACTIVE_PERSONAL_EVIDENCE = """
+    e.status IN ('confirmed','possibly_missing','historical_locked')
+    AND e.deputy_employee_id > 0
+    AND NOT EXISTS (
+        SELECT 1 FROM app_user_deputy_identity i WHERE i.app_user_id=e.owner_user_id
+          AND i.status='confirmed' AND i.deputy_employee_id!=e.deputy_employee_id
+    )
+    AND (e.source_shift_uid NOT LIKE 'deputy-web:%' OR EXISTS (
+        SELECT 1 FROM shifts s
+        WHERE s.owner_user_id=e.owner_user_id AND s.source_uid=e.source_shift_uid
+          AND s.date=e.date AND s.deleted_from_source=0
+          AND COALESCE(s.source_status,'') != 'cancelled'
+          AND COALESCE(s.capture_status,'') != 'cancelled'
+    ))
+"""
+
+
 def _identity_evidence_rows_conn(conn: sqlite3.Connection) -> list[dict[str, object]]:
     users = conn.execute("SELECT id,display_name,deputy_email FROM app_users WHERE is_active=1 ORDER BY id").fetchall()
     result: list[dict[str, object]] = []
     for user in users:
         evidence = conn.execute(
-            """
+            f"""
             SELECT deputy_employee_id, COUNT(*) AS evidence_rows, MIN(first_seen_at) AS first_seen,
                    MAX(last_confirmed_at) AS last_seen
-            FROM deputy_personal_assignment_evidence
-            WHERE owner_user_id=? AND deputy_employee_id IS NOT NULL
-              AND status IN ('confirmed','possibly_missing','historical_locked')
+            FROM deputy_personal_assignment_evidence e
+            WHERE owner_user_id=? AND {_ACTIVE_PERSONAL_EVIDENCE}
             GROUP BY deputy_employee_id ORDER BY evidence_rows DESC, deputy_employee_id
             """,
             (int(user["id"]),),
@@ -7387,12 +7406,12 @@ def get_roster_integrity_diagnostics() -> dict[str, object]:
             (today_text, today_text, today_text),
         ).fetchone()
         evidence = conn.execute(
-            """
+            f"""
             SELECT
                 SUM(CASE WHEN status = 'possibly_missing' AND date >= ? THEN 1 ELSE 0 END) AS possibly_missing,
                 SUM(CASE WHEN status = 'confirmed' AND date >= ? THEN 1 ELSE 0 END) AS confirmed_upcoming,
                 SUM(CASE WHEN status = 'historical_locked' THEN 1 ELSE 0 END) AS locked_personal
-            FROM deputy_personal_assignment_evidence
+            FROM deputy_personal_assignment_evidence e WHERE {_ACTIVE_PERSONAL_EVIDENCE}
             """,
             (today_text, today_text),
         ).fetchone()
@@ -8309,12 +8328,12 @@ def _evaluate_event_coverage(
         })
     evidence_scopes: dict[tuple[str, int], list[sqlite3.Row]] = {}
     for evidence in conn.execute(
-        """
+        f"""
         SELECT e.*, COALESCE(p.canonical_display_name, u.display_name) AS employee_name
         FROM deputy_personal_assignment_evidence e
         JOIN app_users u ON u.id = e.owner_user_id AND u.is_active = 1
         LEFT JOIN crew_people p ON p.id = e.canonical_person_id
-        WHERE e.status IN ('confirmed', 'possibly_missing')
+        WHERE {_ACTIVE_PERSONAL_EVIDENCE} AND e.status != 'historical_locked'
           AND e.production_position = 1
           AND e.date >= ?
         """,
@@ -8951,6 +8970,10 @@ def save_deputy_web_schedule(payload: dict[str, object], owner_user_id: int | No
 
         captured_employee_id = _optional_int(payload.get("authenticated_employee_id"))
         confirmed_employee_id = _authenticated_employee_id_conn(conn, owner_user_id) if owner_user_id is not None else None
+        trusted_employee_id = confirmed_employee_id or captured_employee_id
+        linked_employee_id = _canonical_employee_id_conn(conn, owner_user_id) if owner_user_id is not None else None
+        if captured_employee_id and captured_employee_id != (confirmed_employee_id or linked_employee_id or captured_employee_id):
+            trusted_employee_id = None
         own_counts = _save_deputy_web_own_shifts(
             conn,
             own_shifts,
@@ -8959,7 +8982,7 @@ def save_deputy_web_schedule(payload: dict[str, object], owner_user_id: int | No
             location_lookup,
             captured_at,
             owner_user_id,
-            confirmed_employee_id if confirmed_employee_id is not None else captured_employee_id,
+            trusted_employee_id,
         )
         personal_coverage_counts = _save_personal_capture_coverage(
             conn, payload, owner_user_id, captured_at
@@ -9624,11 +9647,15 @@ def lock_completed_events(conn: sqlite3.Connection | None = None, now: datetime 
             """
             UPDATE deputy_personal_assignment_evidence
             SET status = 'historical_locked'
-            WHERE status != 'historical_locked'
+            WHERE status IN ('confirmed','possibly_missing') AND deputy_employee_id > 0
               AND EXISTS (
-                  SELECT 1 FROM deputy_event_locks l
-                  WHERE l.date = deputy_personal_assignment_evidence.date
-                    AND l.area_location_id = deputy_personal_assignment_evidence.area_location_id
+                  SELECT 1 FROM shifts s
+                  WHERE s.owner_user_id = deputy_personal_assignment_evidence.owner_user_id
+                    AND s.source_uid = deputy_personal_assignment_evidence.source_shift_uid
+                    AND s.date = deputy_personal_assignment_evidence.date
+                    AND s.deleted_from_source = 0 AND s.historical_locked_at IS NOT NULL
+                    AND COALESCE(s.source_status,'') != 'cancelled'
+                    AND COALESCE(s.capture_status,'') != 'cancelled'
               )
             """
         )
@@ -9954,8 +9981,9 @@ def _upsert_personal_assignment_evidence(
             last_seen_at = excluded.last_seen_at,
             last_confirmed_at = excluded.last_confirmed_at,
             missing_capture_count = 0,
-            status = CASE WHEN status = 'historical_locked' THEN status ELSE excluded.status END,
+            status = excluded.status,
             provenance = excluded.provenance
+        WHERE status != 'historical_locked'
         """,
         (
             owner_user_id, employee_id, canonical_person_id, source_uid, source_shift_id,
@@ -9968,6 +9996,18 @@ def _upsert_personal_assignment_evidence(
         ),
     )
     return True
+
+
+def _capture_is_newer(incoming: str, previous: str | None) -> bool:
+    if not previous:
+        return True
+    try:
+        zone = get_settings().timezone
+        moments = [datetime.fromisoformat(value) for value in (incoming, previous)]
+        current, prior = [value if value.tzinfo else value.replace(tzinfo=zone) for value in moments]
+        return current > prior
+    except ValueError:
+        return False
 
 
 def _save_personal_capture_coverage(
@@ -9984,6 +10024,8 @@ def _save_personal_capture_coverage(
         for shift in payload.get("extracted_shifts") or []
         if isinstance(shift, dict) and shift.get("id") not in (None, "")
     }
+    employee = _optional_int(payload.get("authenticated_employee_id"))
+    trusted = _authenticated_employee_id_conn(conn, owner_user_id) or _canonical_employee_id_conn(conn, owner_user_id)
     processed_missing_evidence: set[int] = set()
     for coverage in payload.get("own_roster_coverage") or []:
         if not isinstance(coverage, dict):
@@ -9993,7 +10035,29 @@ def _save_personal_capture_coverage(
         status = str(coverage.get("status") or "failed")
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", start_date) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", end_date):
             continue
-        complete = status == "complete" and bool(coverage.get("pagination_complete"))
+        returned = _optional_int(coverage.get("records_returned")) or 0
+        try:
+            span = (datetime.fromisoformat(end_date) - datetime.fromisoformat(start_date)).days
+        except ValueError:
+            continue
+        # Recheck the actual persisted positives, not just the reported count.
+        window_ids = {
+            row["source_shift_uid"] for row in conn.execute(
+                """SELECT source_shift_uid FROM deputy_personal_assignment_evidence
+                   WHERE owner_user_id=? AND deputy_employee_id=? AND date BETWEEN ? AND ?
+                     AND last_seen_at=? AND status='confirmed'""",
+                (owner_user_id, employee, start_date, end_date, captured_at),
+            )
+        } if status == "complete" else set()
+        complete = (
+            status == "complete" and coverage.get("pagination_complete") is True
+            and payload.get("personal_capture_success") is not False
+            and employee is not None and employee > 0 and trusted in (None, employee)
+            and _optional_int(coverage.get("employee_id")) == employee
+            and 0 <= span < 7 and 0 < returned == len(window_ids & seen_uids)
+        )
+        if status == "complete" and not complete:
+            status = "partial"
         coverage_insert = conn.execute(
             """
             INSERT OR IGNORE INTO deputy_personal_capture_coverage (
@@ -10003,9 +10067,8 @@ def _save_personal_capture_coverage(
             """,
             (
                 owner_user_id, captured_at, start_date, end_date, status,
-                int(coverage.get("records_returned") or 0),
-                1 if coverage.get("pagination_complete") else 0,
-                1 if coverage.get("known_shift_ids_checked") else 0,
+                returned, 1 if coverage.get("pagination_complete") is True else 0,
+                0,
                 str(coverage.get("note") or ""),
             ),
         )
@@ -10016,18 +10079,26 @@ def _save_personal_capture_coverage(
             continue
         evidence_rows = conn.execute(
             """
-            SELECT * FROM deputy_personal_assignment_evidence
-            WHERE owner_user_id = ? AND date BETWEEN ? AND ?
-              AND status IN ('confirmed', 'possibly_missing')
+            SELECT e.*, s.id AS shift_id, s.last_synced_at
+            FROM deputy_personal_assignment_evidence e
+            JOIN shifts s ON s.source_uid=e.source_shift_uid AND s.owner_user_id=e.owner_user_id
+            WHERE e.owner_user_id = ? AND e.date BETWEEN ? AND ? AND e.deputy_employee_id=?
+              AND e.status IN ('confirmed', 'possibly_missing')
+              AND s.deleted_from_source=0 AND s.historical_locked_at IS NULL
             """,
-            (owner_user_id, start_date, end_date),
+            (owner_user_id, start_date, end_date, employee),
         ).fetchall()
+        if evidence_rows:
+            conn.execute(
+                "UPDATE deputy_personal_capture_coverage SET known_shift_ids_checked=1 WHERE id=?",
+                (coverage_insert.lastrowid,),
+            )
         for evidence in evidence_rows:
             evidence_id = int(evidence["id"])
             if (
                 evidence_id in processed_missing_evidence
                 or evidence["source_shift_uid"] in seen_uids
-                or evidence["status"] == "historical_locked"
+                or not _capture_is_newer(captured_at, evidence["last_synced_at"])
             ):
                 continue
             processed_missing_evidence.add(evidence_id)
@@ -10037,28 +10108,23 @@ def _save_personal_capture_coverage(
                 "UPDATE deputy_personal_assignment_evidence SET missing_capture_count = ?, status = ? WHERE id = ?",
                 (missing_count, new_status, evidence_id),
             )
-            shift = conn.execute(
-                "SELECT id, deleted_from_source FROM shifts WHERE owner_user_id = ? AND source_uid = ?",
-                (owner_user_id, evidence["source_shift_uid"]),
-            ).fetchone()
-            if shift is not None:
-                conn.execute(
-                    """
-                    UPDATE shifts
-                    SET missing_capture_count = ?, capture_status = ?,
-                        deleted_from_source = CASE WHEN ? = 'cancelled' THEN 1 ELSE deleted_from_source END,
-                        changed_since_viewed = CASE WHEN ? = 'cancelled' THEN 1 ELSE changed_since_viewed END,
-                        last_changed_at = CASE WHEN ? = 'cancelled' THEN ? ELSE last_changed_at END
-                    WHERE id = ?
-                    """,
-                    (missing_count, new_status, new_status, new_status, new_status, captured_at, int(shift["id"])),
+            conn.execute(
+                """
+                UPDATE shifts
+                SET missing_capture_count = ?, capture_status = ?, last_synced_at = ?,
+                    deleted_from_source = CASE WHEN ? = 'cancelled' THEN 1 ELSE deleted_from_source END,
+                    changed_since_viewed = CASE WHEN ? = 'cancelled' THEN 1 ELSE changed_since_viewed END,
+                    last_changed_at = CASE WHEN ? = 'cancelled' THEN ? ELSE last_changed_at END
+                WHERE id = ?
+                """,
+                (missing_count, new_status, captured_at, new_status, new_status, new_status, captured_at, evidence["shift_id"]),
+            )
+            if new_status == "cancelled":
+                write_shift_changes(
+                    conn, int(evidence["shift_id"]), captured_at,
+                    {"deleted_from_source": (0, 1)},
+                    classifications={"deleted_from_source": ("source_change", True)},
                 )
-                if new_status == "cancelled":
-                    write_shift_changes(
-                        conn, int(shift["id"]), captured_at,
-                        {"deleted_from_source": (0, 1)},
-                        classifications={"deleted_from_source": ("source_change", True)},
-                    )
             counts["retired" if new_status == "cancelled" else "possibly_missing"] += 1
     return counts
 
@@ -10085,11 +10151,41 @@ def fetch_personal_assignment_evidence_for_date(
             LEFT JOIN crew_people p ON p.id = e.canonical_person_id
             LEFT JOIN deputy_schedule_locations l ON l.location_id = e.area_location_id
             WHERE e.date = ? {location_sql}
-              AND e.status IN ('confirmed', 'possibly_missing', 'historical_locked')
+              AND {_ACTIVE_PERSONAL_EVIDENCE}
             ORDER BY e.position_label, employee_name
             """,
             params,
         ).fetchall()
+
+
+def _personal_snapshot_locked(
+    conn: sqlite3.Connection, existing: sqlite3.Row, incoming: dict[str, object], captured_at: str,
+) -> bool:
+    # Deleted rows do not receive a shift lock. Protect their tombstones too.
+    old = _json_loads_dict(str(existing["source_payload"] or "")).get("normalised") or {}
+    location = _optional_int(old.get("area_location_id"))
+    if not existing["historical_locked_at"] and not (
+        existing["deleted_from_source"] and (
+            _event_is_completed(existing["date"], existing["end_at"])
+            or _event_lock_row(conn, existing["date"], location) is not None
+        )
+    ):
+        return False
+    changed_fields = [
+        key for key in ("date", "title", "start_at", "end_at", "description", "source_status")
+        if str(existing[key] or "") != str(incoming[key] or "")
+    ]
+    if existing["deleted_from_source"] and incoming["source_status"] != "cancelled":
+        changed_fields.append("deleted_from_source")
+    if changed_fields and location:
+        conn.execute(
+            """INSERT OR IGNORE INTO deputy_historical_discrepancies
+               (date, area_location_id, source_shift_id, discrepancy_type, captured_at, details)
+               VALUES (?, ?, ?, 'locked_personal_conflict', ?, ?)""",
+            (existing["date"], location, _optional_int(str(existing["source_uid"]).split(":")[-1]),
+             captured_at, "Locked personal fields retained: " + ", ".join(changed_fields)),
+        )
+    return True
 
 
 def _save_deputy_web_own_shifts(
@@ -10113,8 +10209,17 @@ def _save_deputy_web_own_shifts(
         shift_id = str(shift["id"])
         rich_shift = schedule_shift_lookup.get(shift_id)
         merged_shift = dict(shift)
-        if isinstance(rich_shift, dict):
-            merged_shift.update({key: value for key, value in rich_shift.items() if value not in (None, "")})
+        # Schedule rows can already belong to the replacement employee.
+        # Enrich labels only, never personal notes, times, identity or source state.
+        if (isinstance(rich_shift, dict) and _optional_int(rich_shift.get("employee")) == authenticated_employee_id
+                and rich_shift.get("area") == shift.get("area")
+                and rich_shift.get("location") == shift.get("location")):
+            for key in ("areaName", "areaLocationId", "locationName", "roleName"):
+                if not merged_shift.get(key) and rich_shift.get(key):
+                    merged_shift[key] = rich_shift[key]
+        if _optional_int(merged_shift.get("employee")) != authenticated_employee_id:
+            counts["untrusted"] += 1
+            continue
         values = _deputy_web_shift_values(
             merged_shift,
             area_lookup,
@@ -10125,10 +10230,17 @@ def _save_deputy_web_own_shifts(
         )
         if values is None:
             continue
+        if values["source_status"] == "unpublished" and shift.get("isPublished") is False:
+            continue
         counts["seen"] += 1
+        existing = _find_existing_shift_for_web(conn, str(values["source_uid"]), shift_id, owner_user_id)
+        if (existing is not None and _shift_payload_source(existing) == "deputy_web"
+                and not _capture_is_newer(captured_at, existing["last_synced_at"])):
+            continue
+        if existing is not None and _personal_snapshot_locked(conn, existing, values, captured_at):
+            continue
         _record_known_location_from_shift(conn, values, owner_user_id, captured_at)
         _upsert_personal_assignment_evidence(conn, values, owner_user_id, captured_at)
-        existing = _find_existing_shift_for_web(conn, str(values["source_uid"]), shift_id, owner_user_id)
         if existing is None:
             conn.execute(
                 """
@@ -10746,7 +10858,7 @@ def _reconcile_effective_personal_rosters_conn(
                 )
                 counts["filled"] += 1
                 continue
-            if _shift_payload_source(existing) != "deputy_shared_effective_roster":
+            if existing["historical_locked_at"] or _shift_payload_source(existing) != "deputy_shared_effective_roster":
                 continue
             existing_payload = _json_loads_dict(str(existing["source_payload"] or ""))
             existing_effective = (
@@ -10794,7 +10906,7 @@ def _reconcile_effective_personal_rosters_conn(
             SELECT * FROM shifts
             WHERE owner_user_id=? AND date>=?
               AND source_url_hash=? AND source_uid LIKE ?
-              AND deleted_from_source=0
+              AND deleted_from_source=0 AND historical_locked_at IS NULL
             """,
             (
                 owner_user_id, today_text, f"deputy-shared-effective:{owner_user_id}",

@@ -6,6 +6,8 @@ import re
 import sqlite3
 import sys
 import tempfile
+from datetime import datetime
+from unittest.mock import patch
 from pathlib import Path
 
 
@@ -191,7 +193,14 @@ def main() -> None:
                 (shift_id, now, "Travel then Overnighter", 105, employee_id, name,
                  "2026-12-15T12:00:00+13:00", "2026-12-15T17:00:00+13:00", "2026-12-15", 18000),
             )
-    personal_day = client.get("/day/2026-12-15")
+    # The self-travel control is intentionally only available for today/future.
+    class TravelClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 15, 10, tzinfo=tz)
+
+    with patch.object(main_module, "datetime", TravelClock):
+        personal_day = client.get("/day/2026-12-15")
     assert personal_day.status_code == 200
     assert re.search(r'<span>Jayden-lee</span>[^<]*(?:<small[^>]*>[^<]*</small>\s*)*</strong>\s*<span role="cell">Rav91</span>', personal_day.text)
     assert re.search(r'<span>Grant Woolston</span>[^<]*(?:<small[^>]*>[^<]*</small>\s*)*</strong>\s*<span role="cell">-</span>', personal_day.text)

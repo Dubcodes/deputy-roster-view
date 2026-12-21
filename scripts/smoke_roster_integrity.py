@@ -514,8 +514,9 @@ def main() -> None:
     # One complete absence warns; partial coverage does not advance; the second complete absence retires.
     missing_payload = {
         **payload, "captured_at": (now + timedelta(minutes=2)).isoformat(),
-        "extracted_shifts": [],
-        "own_roster_coverage": [{**own_coverage[0], "records_returned": 0}],
+        # The weekly endpoint must still return real published work for this employee.
+        "extracted_shifts": [{**own_shift, "id": 2200724, "area": 112, "areaName": "684"}],
+        "own_roster_coverage": [{**own_coverage[0], "employee_id": 17, "records_returned": 1}],
     }
     save_deputy_web_schedule(missing_payload, owner_user_id=1)
     with sqlite3.connect(db_path) as conn:

@@ -1,0 +1,174 @@
+"""Offline personal capture, historical lock and rostered-hours regressions."""
+from __future__ import annotations
+
+import gc
+import os
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+TEMP = tempfile.TemporaryDirectory(prefix="roster-lifecycle-")
+os.environ.update(DATA_DIR=TEMP.name, DB_PATH=str(Path(TEMP.name) / "test.sqlite3"), TZ="Pacific/Auckland")
+
+from app import database as db, deputy_web as web
+from app.main import build_timesheet_summary, combine_adjacent_shifts, decorate_shift
+
+NOW = datetime.fromisoformat("2026-12-14T09:00:00+13:00")
+DAY = "2026-12-17"
+
+
+class Clock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
+
+
+def shift(uid, role, start, end, day=17, location=121, **fields):
+    return dict(id=uid, area=uid, areaName=role, location=location, employee=17,
+                start=f"2026-12-{day}T{start}:00+13:00", end=f"2026-12-{day}T{end}:00+13:00",
+                isPublished=True, isOpen=False, **fields)
+
+
+OLD = shift(42570, "CCU1", "15:00", "21:00")
+PAIR = [shift(43799, "684", "14:45", "15:15"), shift(42568, "SVT", "15:15", "21:30")]
+WINDOW = dict(start_date="2026-12-14", end_date="2026-12-20", status="complete",
+              employee_id=17, pagination_complete=True, records_returned=2)
+
+
+def save(minute, rows, windows=(), shared=(), employee=17):
+    return db.save_deputy_web_schedule({
+        "captured_at": (NOW + timedelta(minutes=minute)).isoformat(),
+        "authenticated_employee_id": employee, "extracted_shifts": rows,
+        "own_roster_coverage": list(windows), "extracted_schedule_shifts": list(shared),
+    }, owner_user_id=1)
+
+
+def status():
+    with db.get_connection() as conn:
+        return tuple(conn.execute("""SELECT status, missing_capture_count FROM deputy_personal_assignment_evidence
+                                     WHERE source_shift_id='42570'""").fetchone())
+
+
+@patch.object(db, "datetime", Clock)
+class Lifecycle(unittest.TestCase):
+    def setUp(self):
+        os.environ["DB_PATH"] = str(Path(TEMP.name) / (self._testMethodName + ".sqlite3"))
+        db.get_settings.cache_clear()
+        self.addCleanup(gc.collect)
+        db.init_db()
+        with db.get_connection() as conn:
+            conn.execute("""INSERT INTO app_users(id, deputy_email, display_name, pin_hash, deputy_web_url,
+                          is_active, created_at, updated_at) VALUES(1,'a@example.test','A','x','',1,'','')""")
+            conn.execute("""INSERT INTO crew_people(deputy_employee_id,canonical_display_name,app_user_id,
+                          is_active,created_at,updated_at) VALUES(17,'A',1,1,'','')""")
+
+    def test_window(self):
+        start, end = NOW.replace(hour=0), NOW.replace(day=20, hour=23, minute=59, second=59)
+        body = dict(success=True, data=PAIR)
+        def complete(pages, **query):
+            params = dict(employee="17", published="TRUE", start=start.isoformat(), end=end.isoformat())
+            params.update(query)
+            return web._verified_personal_window(params, pages, "17", start.tzinfo)
+        self.assertTrue(complete([body]))
+        for bad in (dict(data=[]), dict(success=False), dict(nextCursor="next"),
+                    dict(data=[{**OLD, "employee": 18}]), dict(data=[{}]), dict(hasMore=True)):
+            self.assertFalse(complete([{**body, **bad}]))
+        for query in (dict(employee="18"), dict(cursor="later"), dict(area="1"),
+                      dict(published="FALSE"), dict(start=NOW.isoformat())):
+            self.assertFalse(complete([body], **query))
+        self.assertTrue(complete([{**body, "nextCursor": "second"}, dict(success=True, data=[OLD])]))
+        self.assertTrue(web._extract_management_shifts({"data": [{**OLD, "isCancelled": True}]})[0]["isCancelled"])
+
+    def test_empty_and_wrong_scope(self):
+        save(0, [OLD])
+        for i, (rows, changes, employee) in enumerate([
+            ([], {"records_returned": 0}, 17), ([], {}, 17), (PAIR, {"status": "failed"}, 17),
+            (PAIR, {"status": "partial"}, 17), (PAIR, {"pagination_complete": False}, 17),
+            (PAIR, {"employee_id": 18}, 17), (PAIR, {}, 18), (PAIR, {}, None),
+            ([{**OLD, "id": 23, "employee": 18}], {"records_returned": 1}, 17),
+        ], 1):
+            save(i, rows, [{**WINDOW, **changes}], employee=employee)
+            self.assertEqual(status(), ("confirmed", 0), i)
+
+    def test_merge(self):
+        other = {**OLD, "employee": 18, "employeeName": "B", "note": "OB", "areaName": "DIR"}
+        save(1, [OLD], shared=[other])
+        self.assertEqual([r["deputy_employee_id"] for r in db.fetch_personal_assignment_evidence_for_date(DAY)], [17])
+        row, = db.fetch_shifts_for_date(DAY, 1)
+        self.assertFalse(row["description"])
+        self.assertIn("CCU1", row["title"])
+        save(2, [{**OLD, "isCancelled": True}], shared=[{**other, "employee": 17}])
+        self.assertEqual(status()[0], "cancelled")
+
+    def test_sequence(self):
+        save(0, [OLD])
+        two = [WINDOW, {**WINDOW, "start_date": DAY}]
+        save(2, PAIR, two)
+        save(2, PAIR, two)
+        save(1, PAIR, [WINDOW])
+        self.assertEqual(status(), ("possibly_missing", 1))
+        save(3, [OLD])
+        self.assertEqual(status(), ("confirmed", 0))
+        save(4, PAIR, [WINDOW])
+        save(5, PAIR, [WINDOW])
+        self.assertEqual(status(), ("cancelled", 2))
+        save(3, [OLD])
+        self.assertEqual(status(), ("cancelled", 2))
+        save(6, [OLD])
+        self.assertEqual(status(), ("confirmed", 0))
+
+    def test_lock(self):
+        save(0, [OLD], shared=[{**PAIR[1], "employeeName": "A"}])
+        save(1, PAIR, [WINDOW])
+        save(2, PAIR, [WINDOW])
+        self.assertEqual(status(), ("cancelled", 2))
+        db.lock_completed_events(now=NOW + timedelta(days=6))
+        self.assertEqual(status(), ("cancelled", 2))
+        with db.get_connection() as conn:
+            conn.execute("UPDATE deputy_personal_assignment_evidence SET status='historical_locked'")
+        self.assertNotIn("42570", {r["source_shift_id"] for r in db.fetch_personal_assignment_evidence_for_date(DAY)})
+        save(3, [OLD, {**PAIR[1], "areaName": "DIR"}])
+        self.assertEqual([r["title"].split()[-1] for r in db.fetch_shifts_for_date(DAY, 1)
+                          if not r["deleted_from_source"]], ["684", "SVT"])
+
+    def test_personal_only_lock(self):
+        save(0, [OLD])
+        db.lock_completed_events(now=NOW + timedelta(days=6))
+        save(1, PAIR, [WINDOW])
+        save(2, PAIR, [WINDOW])
+        self.assertEqual(status(), ("historical_locked", 0))
+
+    def test_december(self):
+        earlier = shift(42600, "SVT", "10:00", "22:00", 16, 64)
+        save(0, [OLD, earlier, shift(42949, "CCU1", "15:00", "21:00", 24),
+                 shift(42000, "Director", "08:15", "18:30", 12, 66, note="684")])
+        save(1, [*PAIR, shift(42557, "Travel then Overnighter", "12:00", "17:00", 15, 105, note="Rav91"),
+                 shift(42600, "Sound", "11:00", "23:00", 16, 64, note="On track 1100\n7 races 1315 | 1649"),
+                 shift(42700, "684", "11:00", "12:00", 18, 65), shift(42701, "DIR", "12:00", "21:00", 18, 65)])
+        def totals():
+            summary = build_timesheet_summary(date(2026, 12, 20), 1)
+            return [item["total"] for item in summary["days"]]
+        self.assertEqual(totals()[10], 12.75)
+        for minute in (2, 3):
+            save(minute, PAIR, [{**WINDOW, "start_date": DAY, "end_date": DAY}])
+        days = totals()
+        self.assertEqual(days[5:12], [10.25, 0, 0, 5, 12, 6.75, 10])
+        self.assertEqual(sum(days[7:]), 33.75)
+        self.assertEqual(sum(days), 44)  # Only the supplied individual days.
+        active = [s for s in combine_adjacent_shifts([decorate_shift(r) for r in db.fetch_shifts_for_date(DAY, 1)])
+                  if not s["deleted_from_source"]]
+        self.assertEqual(len(active), 1)
+        self.assertEqual(db.fetch_shifts_for_date("2026-12-24", 1)[0]["raw_hours"], 6)
+        self.assertIn("role", {r["field_name"] for r in db.get_shift_changes_for_date("2026-12-16")})
+
+
+if __name__ == "__main__":
+    try:
+        unittest.main()
+    finally:
+        gc.collect()
+        TEMP.cleanup()

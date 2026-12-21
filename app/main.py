@@ -2874,12 +2874,20 @@ def merge_shift_pair(left: dict[str, object], right: dict[str, object]) -> dict[
 
 def combine_adjacent_shifts(shifts: list[dict[str, object]]) -> list[dict[str, object]]:
     combined: list[dict[str, object]] = []
-    for shift in sorted(shifts, key=lambda item: (str(item.get("start_at") or ""), int(item.get("id") or 0))):
+    cancelled = []
+
+    def order(item: dict[str, object]) -> tuple[str, int]:
+        return str(item.get("start_at") or ""), int(item.get("id") or 0)
+
+    for shift in sorted(shifts, key=order):
+        if int(shift.get("deleted_from_source") or 0):
+            cancelled.append(shift)
+            continue
         if combined and can_merge_shift(combined[-1], shift):
             combined[-1] = merge_shift_pair(combined[-1], shift)
         else:
             combined.append(shift)
-    return combined
+    return sorted(combined + cancelled, key=order) if cancelled else combined
 
 
 def schedule_label_key(value: str | None) -> str:

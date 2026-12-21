@@ -38,6 +38,7 @@ OFFLINE_SMOKES = (
     "smoke_sync_health_open_positions_0527.py",
     "smoke_evidence_authority_0521.py",
     "smoke_roster_integrity.py",
+    "smoke_roster_lifecycle.py",
     "smoke_personal_roster_integrity_0524.py",
     "smoke_route_flows.py",
     "smoke_account_onboarding.py",

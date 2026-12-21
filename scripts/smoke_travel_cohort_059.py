@@ -5,6 +5,8 @@ import re
 import sqlite3
 import sys
 import tempfile
+from datetime import datetime
+from unittest.mock import patch
 from pathlib import Path
 
 
@@ -57,7 +59,7 @@ def main() -> None:
         fetch_personal_assignment_evidence_for_date,
         get_shift_changes_for_date,
         init_db,
-        save_deputy_web_schedule,
+        save_deputy_web_schedule as persist_capture,
         upsert_travel_route,
     )
     from app.deputy_web import _extract_management_shifts, _extract_schedule_shifts, _travel_family_location_ids
@@ -81,6 +83,16 @@ def main() -> None:
     from app.security import hash_pin
     from app.travel_cohorts import travel_family_locations_match
     from fastapi.testclient import TestClient
+
+    def save_deputy_web_schedule(payload, **kwargs):
+        # Replay these pre-event updates at their capture time, before the six-hour lock.
+        class CaptureClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.fromisoformat(payload["captured_at"]).astimezone(tz)
+
+        with patch("app.database.datetime", CaptureClock):
+            return persist_capture(payload, **kwargs)
 
     init_db()
     with sqlite3.connect(get_settings().db_path) as conn:
