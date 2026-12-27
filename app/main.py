@@ -3943,6 +3943,8 @@ def effective_schedule_items(rows: list[object]) -> tuple[list[dict[str, object]
     items = []
     for row in rows:
         item = decorate_schedule_row(row)
+        if item.get("is_published") == 0 and item.get("employee_id"):
+            continue
         if not schedule_area_is_hidden(str(item.get("area_display") or "Role")):
             items.append(item)
     mark_proven_concurrent_assignments(items)
@@ -4084,6 +4086,7 @@ def schedule_people(
                 "employee_name": employee_name,
                 "employee_id": item.get("employee_id"),
                 "position_parts": [],
+                "shared_source_shift_ids": [],
                 "vehicle_parts": [],
                 "change_parts": [],
                 "change_times": [],
@@ -4094,6 +4097,7 @@ def schedule_people(
                 "conflict_warnings": [],
             },
         )
+        person["shared_source_shift_ids"].append(item.get("source_shift_id"))
         if item.get("assignment_changed"):
             person["changed"] = True
             append_unique(person["change_parts"], str(item.get("assignment_change_summary") or "Changed"))
@@ -4126,6 +4130,7 @@ def schedule_people(
                 "employee_name": person.get("employee_name") or "Open shift",
                 "employee_id": person.get("employee_id"),
                 "position_label": position_label,
+                "shared_source_shift_ids": person["shared_source_shift_ids"],
                 "vehicle_label": vehicle_label,
                 "sort_order": sort_order,
                 "changed": bool(person.get("changed")),
@@ -4152,6 +4157,54 @@ def schedule_people(
             str(person.get("employee_name") or ""),
         ),
     )
+
+
+def apply_crew_vehicles(
+    people: list[dict[str, object]], rows: list[object], identities: list[dict[str, object]],
+    prior_schedule: list[object], *, shifts=(), prior_shifts=(), owner=None,
+) -> None:
+    """Use the same projection for both Day routes, after crew visibility filtering."""
+    by_employee = {safe_int(item.get("deputy_employee_id")): item for item in identities}
+    targets = []
+    for person in people:
+        employee = safe_int(person.get("employee_id"))
+        if not employee or employee <= 0:
+            continue
+        # A published Deputy assignment does not require a linked login.
+        targets.append(by_employee.get(employee) or {
+            "id": -employee, "deputy_employee_id": employee,
+            "canonical_display_name": person.get("employee_name"), "aliases": [],
+        })
+    projections = interpret_deputy_workdays_for_people(
+        shifts, structured_rows=rows, identity_records=targets,
+        preceding_rows=prior_shifts, preceding_structured_rows=prior_schedule,
+        raw_evidence_owner_identity=owner,
+    )
+    for person in people:
+        employee = safe_int(person.get("employee_id"))
+        if not employee or employee <= 0:
+            continue
+        key = int(by_employee.get(employee, {}).get("id") or -employee)
+        sources = set(person.get("shared_source_shift_ids") or [])
+        workdays = [
+            item for item in projections.get(key, [])
+            if sources.intersection(item["shared_source_shift_ids"])
+            or (not sources and owner and safe_int(owner.get("deputy_employee_id")) == employee)
+        ]
+        if not workdays:
+            continue
+        vehicles = list(dict.fromkeys(str(item["vehicle"]) for item in workdays if item["vehicle"]))
+        person["vehicle_label"] = ", ".join(vehicles)
+        conflicts = [item for item in workdays if item["vehicle_conflict"]]
+        if conflicts:
+            values = dict.fromkeys(str(v) for item in conflicts for v in item["vehicle_conflict_values"])
+            person["vehicle_conflict_warning"] = "Vehicle assignment conflict: " + " / ".join(values)
+        if len(workdays) == 1:
+            workday = workdays[0]
+            person["vehicle_provenance"] = workday["vehicle_provenance"]
+            person["structured_vehicle_label"] = workday["structured_vehicle"]
+            person["roster_note_vehicle_label"] = workday["roster_note_vehicle"]
+            person["roster_note_vehicle_evidence"] = workday["current_roster_note_evidence"]
 
 
 def reconcile_personal_assignment_evidence(
@@ -4202,6 +4255,7 @@ def reconcile_personal_assignment_evidence(
                         and safe_int(person.get("employee_id")) == evidence_employee_id
                     ) or (
                         evidence_person_id is not None
+                        and (not evidence_employee_id or not person.get("employee_id"))
                         and safe_int(person.get("canonical_person_id")) == evidence_person_id
                     )
                 ),
@@ -4266,6 +4320,7 @@ def reconcile_personal_assignment_evidence(
                 and safe_int(person.get("employee_id")) == evidence_employee_id
             ) or (
                 evidence_person_id is not None
+                and (not evidence_employee_id or not person.get("employee_id"))
                 and safe_int(person.get("canonical_person_id")) == evidence_person_id
             )
         ), None)
@@ -8032,6 +8087,12 @@ def day_view(
             event_end_at=selected_event.get("end_at") if selected_event else None,
             travel_participant_union=global_travel_context,
         )
+        if selected_event:
+            prior = fetch_deputy_schedule_for_date((day_date - timedelta(days=1)).isoformat())
+            apply_crew_vehicles(
+                global_schedule_people, global_schedule_rows, crew_identity_records(),
+                global_crew_schedule_rows(prior),
+            )
         apply_schedule_self_travel(
             global_schedule_people,
             date_text,
@@ -8167,12 +8228,6 @@ def day_view(
         note_travel_cohort = True
     if travel_schedule_context:
         show_vehicle_assignment_as_travel(shifts)
-    elif schedule_location_ids:
-        previous_day_text = (day_date - timedelta(days=1)).isoformat()
-        previous_day_rows = fetch_deputy_schedule_for_date(
-            previous_day_text,
-            location_ids=schedule_location_ids,
-        )
     deputy_event_changes = decorate_event_changes(
         fetch_deputy_event_changes_for_date(
             date_text,
@@ -8195,15 +8250,8 @@ def day_view(
     deputy_event_change_groups = group_event_changes(deputy_event_changes)
     if deputy_schedule_rows:
         apply_event_changes_to_schedule_people(deputy_schedule_people, deputy_event_change_groups)
-    for shift in shifts:
-        if not str(shift.get("header_vehicle_label") or "").strip():
-            resolved_person = schedule_person_for_user(deputy_schedule_people, user, shift)
-            if resolved_person:
-                shift["resolved_vehicle"] = str(resolved_person.get("vehicle_label") or "")
-                shift["resolved_vehicle_provenance"] = str(resolved_person.get("vehicle_provenance") or "structured_deputy")
-                shift["structured_vehicle_label"] = str(resolved_person.get("structured_vehicle_label") or resolved_person.get("vehicle_label") or "")
-                shift["roster_note_vehicle_label"] = str(resolved_person.get("roster_note_vehicle_label") or "")
-                shift["roster_note_vehicle_evidence"] = resolved_person.get("roster_note_vehicle_evidence")
+    # Project each duty directly. A day-wide crew label is not a source vehicle.
+    active_shifts = [shift for shift in shifts if not shift.get("deleted_from_source")]
     interpreter_identities = crew_identity_records()
     current_user_id = safe_int(user.get("id")) if isinstance(user, dict) else None
     previous_interpreted_date = (day_date - timedelta(days=1)).isoformat()
@@ -8218,7 +8266,7 @@ def day_view(
     interpreted_by_shift_id = {
         int(source_id): workday
         for workday in interpret_deputy_workdays(
-            shifts,
+            active_shifts,
             structured_rows=deputy_schedule_rows,
             person_identity=interpreter_person,
             identity_records=interpreter_identities,
@@ -8236,30 +8284,11 @@ def day_view(
                 values = " / ".join(str(value) for value in workday.get("vehicle_conflict_values") or [])
                 shift["vehicle_conflict_warning"] = f"Vehicle assignment conflict: {values}" if values else "Vehicle assignment conflict"
             shift["interpreted_workday"] = workday
-    canonical_people_workdays = interpret_deputy_workdays_for_people(
-        shifts,
-        structured_rows=deputy_schedule_rows,
-        identity_records=interpreter_identities,
-        preceding_rows=preceding_interpreter_rows,
-        preceding_structured_rows=preceding_interpreter_structured,
-        raw_evidence_owner_identity=interpreter_person,
+    apply_crew_vehicles(
+        deputy_schedule_people, deputy_schedule_rows, interpreter_identities,
+        preceding_interpreter_structured, shifts=active_shifts,
+        prior_shifts=preceding_interpreter_rows, owner=interpreter_person,
     )
-    for person in deputy_schedule_people:
-        person_id = safe_int(person.get("canonical_person_id"))
-        workdays = canonical_people_workdays.get(person_id or -1, [])
-        workday = next((item for item in workdays if item.get("date") == date_text), None)
-        if not workday:
-            continue
-        vehicle = str(workday.get("vehicle") or "").strip()
-        if vehicle:
-            person["vehicle_label"] = vehicle
-            person["vehicle_provenance"] = str(workday.get("vehicle_provenance") or "structured_deputy")
-            person["structured_vehicle_label"] = str(workday.get("structured_vehicle") or "")
-            person["roster_note_vehicle_label"] = str(workday.get("roster_note_vehicle") or "")
-            person["roster_note_vehicle_evidence"] = list(workday.get("current_roster_note_evidence") or [])
-        if workday.get("vehicle_conflict"):
-            values = " / ".join(str(value) for value in workday.get("vehicle_conflict_values") or [])
-            person["vehicle_conflict_warning"] = f"Vehicle assignment conflict: {values}" if values else "Vehicle assignment conflict"
     apply_shift_self_travel(shifts, date_text, date_text, owner_user_id)
     apply_schedule_self_travel(
         deputy_schedule_people,

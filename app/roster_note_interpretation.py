@@ -72,7 +72,11 @@ def vehicle_aliases() -> dict[str, str]:
         for label in labels:
             key = identity_key(label)
             if key:
-                known[key] = canonical or label.strip()
+                # A collision is not resolved by catalogue sort order.
+                if key in known and identity_key(known[key]) != identity_key(canonical):
+                    known[key] = ""
+                else:
+                    known[key] = canonical or label.strip()
     _vehicle_alias_cache = (time.monotonic(), known)
     return known
 
@@ -85,7 +89,7 @@ def canonical_vehicle_label(value: object) -> str:
     if key == "truckunspecified":
         return TRUCK_LABEL
     known = vehicle_aliases()
-    if key in known:
+    if known.get(key):
         return known[key]
     # `qua684` is an established human shorthand for vehicle 684.  Other
     # QUA-number labels may be real, distinct catalogue labels, so never
@@ -102,7 +106,11 @@ def canonical_vehicle_label(value: object) -> str:
 def _vehicle_token(token: str) -> str:
     canonical = canonical_vehicle_label(token)
     key = identity_key(token)
-    if VEHICLE_ALLOCATION_TOKEN_RE.fullmatch(token) or key in vehicle_aliases():
+    if re.fullmatch(r"\d{4}", key):
+        return ""
+    if key in vehicle_aliases():
+        return vehicle_aliases()[key]
+    if VEHICLE_ALLOCATION_TOKEN_RE.fullmatch(token):
         return canonical
     if key == "qua684" or re.fullmatch(r"(?!qua)[a-z]{1,4}\d{3}", key):
         return canonical
@@ -123,8 +131,9 @@ def _person_tokens(tokens: Iterable[str]) -> list[str]:
 def standalone_vehicle_note(value: object) -> str:
     """Accept one known vehicle identifier as the entire note."""
     text = str(value or "").strip()
-    if VEHICLE_ALLOCATION_TOKEN_RE.fullmatch(text) or text.casefold() == "qua684":
-        return canonical_vehicle_label(text)
+    if (VEHICLE_ALLOCATION_TOKEN_RE.fullmatch(text) or text.casefold() == "qua684"
+            or (text and "\n" not in text and identity_key(text) in vehicle_aliases())):
+        return _vehicle_token(text)
     return ""
 
 

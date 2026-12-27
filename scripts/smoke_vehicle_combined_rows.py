@@ -3,10 +3,15 @@ from __future__ import annotations
 """Deterministic regression coverage for Deputy split and combined vehicle rows."""
 
 import json
+import os
+import tempfile
 import sys
 from pathlib import Path
 
 
+# Catalogue lookup can open SQLite even for pure interpreter fixtures.
+TEMP = tempfile.TemporaryDirectory(prefix="combined-vehicles-")
+os.environ.update(DATA_DIR=TEMP.name, DB_PATH=":memory:")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from app.interpreted_workdays import interpret_deputy_workdays, interpret_deputy_workdays_for_people
@@ -126,7 +131,9 @@ projected = interpret_deputy_workdays_for_people(
 )
 assert projected[1][0]["vehicle"] == "Rav91" and not projected[2][0]["vehicle"]
 personal_conflict = single([personal_note("Rav91")], person_identity=jayden_owner, structured_rows=[row("van", "Travel", "684")])
-assert personal_conflict["vehicle_conflict"] and not personal_conflict["vehicle"]
+assert personal_conflict["vehicle_conflict"] and personal_conflict["vehicle"] == "684"
+assert personal_conflict["vehicle_provenance"] == "structured_deputy"
+assert personal_conflict["vehicle_evidence"]["structured_values"] == ["684"]
 assert set(personal_conflict["vehicle_conflict_values"]) == {"684", "Rav91"}
 named_wins = single(
     [personal_note("Rav91"), row("named", "Travel", description="684 Jayden")],
