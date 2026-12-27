@@ -30,7 +30,9 @@ OFFLINE_SMOKES = (
     "smoke_love_racing_details.py",
     "smoke_note_interpretation.py",
     "smoke_vehicle_combined_rows.py",
+    "smoke_shared_vehicles.py",
     "smoke_vehicle_evidence_projection_0526.py",
+    "smoke_rental_resource_0525.py",
     "smoke_diagnostic_privacy.py",
     "smoke_notifications.py",
     "smoke_travel_cohort_059.py",
@@ -57,8 +59,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run Re-Deputy's deterministic offline release gate.")
     parser.add_argument("--responsive", action="store_true", help="Also run the local Playwright 320px/375px browser gate.")
     args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="redeputy-offline-") as directory:
+        return run_offline(directory, args.responsive)
+
+
+def run_offline(directory: str, responsive: bool) -> int:
     env = os.environ.copy()
     env.update({
+        "TEMP": directory, "TMP": directory, "TMPDIR": directory,
+        "DATA_DIR": directory, "DB_PATH": str(Path(directory) / "fallback.sqlite3"),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONUNBUFFERED": "1",
         "PYTHONPATH": str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""),
@@ -84,7 +93,7 @@ def main() -> int:
         run("fresh database rehearsal", [sys.executable, "scripts/rehearse_migration.py", "--empty", fresh_database], env)
         run("0.5.13 upgrade rehearsal", [sys.executable, "scripts/rehearse_migration.py", upgrade_database], env)
         run("assignment/link collision audit", [sys.executable, "scripts/audit_assignment_keys.py", upgrade_database], env)
-    if args.responsive:
+    if responsive:
         run("responsive 320px/375px browser gate", [sys.executable, "scripts/smoke_workday_responsive.py"], env)
         run("0.5.4 Admin/Help responsive browser gate", [sys.executable, "scripts/smoke_patch_054_responsive.py"], env)
     else:

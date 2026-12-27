@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VISUAL_DIR = ROOT / ".codex_tmp_054_visual"
+VISUAL_DIR = Path(tempfile.mkdtemp(prefix="redeputy-admin-visual-"))
 
 
 def free_port() -> int:

@@ -478,7 +478,7 @@ def assert_cache_queue_and_precedence() -> None:
 
 
 def main() -> None:
-    temp_dir = Path(tempfile.mkdtemp(prefix=".codex_tmp_love-racing-detail-", dir=ROOT))
+    temp_dir = Path(tempfile.mkdtemp(prefix="redeputy-love-racing-detail-"))
     os.environ.update(
         DATA_DIR=str(temp_dir),
         DB_PATH=str(temp_dir / "details.sqlite3"),

@@ -4,6 +4,7 @@ import os
 import shutil
 import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -12,9 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def configure() -> Path:
     sys.path.insert(0, str(ROOT))
-    temp_dir = ROOT / ".codex_tmp_override_smoke"
-    shutil.rmtree(temp_dir, ignore_errors=True)
-    temp_dir.mkdir(parents=True)
+    temp_dir = Path(tempfile.mkdtemp(prefix="redeputy-overrides-"))
     os.environ["DATA_DIR"] = str(temp_dir)
     os.environ["DB_PATH"] = str(temp_dir / "override.sqlite3")
     os.environ["APP_SECRET_KEY"] = "override-smoke-secret"
