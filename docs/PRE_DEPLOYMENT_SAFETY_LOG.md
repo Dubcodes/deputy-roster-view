@@ -646,3 +646,25 @@ evidence rather than as a production position. A Rental lead-in therefore preser
 the combined Deputy workday boundary while the genuine production Area remains the
 person's role. Open Rental rows remain source context, never crew vacancies. No
 schema, capture, write, Compose, or deployment change is included.
+
+---
+
+## Roster integrity and shared vehicles candidate
+
+Local branch `fix/roster-integrity-and-global-vehicles` starts at `50fa5b7`.
+See [the investigation and historical review procedure](ROSTER_INTEGRITY_REVIEW.md).
+The candidate verifies existing personal capture windows, preserves cancellation
+at completion, protects shared and personal identity boundaries, projects scoped
+vehicle evidence on both Day routes and corrects reminder and change handling.
+No requests were added. No schema migration or historical repair is included.
+
+The full offline gate with responsive checks passed at `889e7e8`. Both database
+rehearsals passed twice with integrity OK, zero foreign-key violations and
+effective write mode off. The synthetic Cambridge result is 6h45 after two
+qualifying omissions before locking. A partial capture still retains 12h45.
+The historical audit SELECT was tested on synthetic data only.
+
+Before release, review sanitised capture scope, omission and lock history,
+shared Travel evidence and the incomplete fortnight inputs. Existing active
+stale snapshots need separate review. The candidate has not been published
+or deployed, and no live Deputy or notification test was performed.
