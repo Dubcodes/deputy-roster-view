@@ -8547,10 +8547,12 @@ def _prune_missing_deputy_schedule_rows(
             # different account may legitimately see a different slice of the
             # shared schedule, so it must never retire somebody else's evidence.
             observed_here = conn.execute(
-                "SELECT 1 FROM deputy_schedule_observations WHERE source_shift_id=? AND observer_key=?",
+                "SELECT last_seen_at FROM deputy_schedule_observations WHERE source_shift_id=? AND observer_key=?",
                 (source_shift_id, observer_key),
             ).fetchone()
-            if observed_here is None:
+            if observed_here is None or not _capture_is_newer(
+                str(payload.get("captured_at") or ""), observed_here["last_seen_at"],
+            ):
                 continue
             conn.execute(
                 """
@@ -8794,8 +8796,9 @@ def _retire_complete_native_audio_absences(
             """SELECT s.* FROM deputy_schedule_observations observation
                JOIN deputy_schedule_shifts s ON s.source_shift_id=observation.source_shift_id
                WHERE observation.observer_key=? AND observation.active=1
-                 AND s.date=? AND s.area_location_id=?""",
-            (observer_key, date_text, location_id),
+                 AND s.date=? AND s.area_location_id=?
+                 AND julianday(observation.last_seen_at) < julianday(?)""",
+            (observer_key, date_text, location_id, captured_at),
         ).fetchall():
             source_shift_id = int(row["source_shift_id"])
             position = _event_position(row["area_name"])
@@ -9022,7 +9025,7 @@ def save_deputy_web_schedule(payload: dict[str, object], owner_user_id: int | No
                 "date": start_at[:10],
                 "duration": _optional_float(shift.get("duration")),
                 "is_open": 1 if shift.get("isOpen") else 0,
-                "is_published": 1 if shift.get("isPublished") else 0,
+                "is_published": 1 if shift.get("isPublished") and not _deputy_shift_cancelled(shift) else 0,
                 "note": str(shift.get("note") or ""),
                 "raw_payload": json_dumps(shift),
             }
@@ -9030,6 +9033,7 @@ def save_deputy_web_schedule(payload: dict[str, object], owner_user_id: int | No
                 "SELECT * FROM deputy_schedule_shifts WHERE source_shift_id = ?",
                 (source_shift_id,),
             ).fetchone()
+            stale = existing is not None and _capture_is_newer(existing["captured_at"], captured_at)
             event_lock = _event_lock_row(
                 conn, str(values["date"]), _optional_int(values["area_location_id"]),
                 str(values["start_at"]), str(values["end_at"]),
@@ -9093,7 +9097,7 @@ def save_deputy_web_schedule(payload: dict[str, object], owner_user_id: int | No
                 values["is_open"] = existing["is_open"]
                 values["is_published"] = existing["is_published"]
                 values["raw_payload"] = existing["raw_payload"]
-            change_summary = "" if event_lock is not None else _schedule_change_summary(existing, values)
+            change_summary = "" if stale or event_lock is not None else _schedule_change_summary(existing, values)
             changed = bool(change_summary)
             if changed:
                 _record_schedule_assignment_change(conn, source_shift_id, existing, values, captured_at)
@@ -9126,6 +9130,7 @@ def save_deputy_web_schedule(payload: dict[str, object], owner_user_id: int | No
                     change_summary = CASE WHEN ? THEN ? ELSE deputy_schedule_shifts.change_summary END,
                     note = excluded.note,
                     raw_payload = excluded.raw_payload
+                WHERE NOT ?
                 """,
                 (
                     source_shift_id,
@@ -9152,6 +9157,7 @@ def save_deputy_web_schedule(payload: dict[str, object], owner_user_id: int | No
                     captured_at,
                     1 if changed else 0,
                     change_summary,
+                    stale,
                 ),
             )
             sources = set()
@@ -9176,12 +9182,17 @@ def save_deputy_web_schedule(payload: dict[str, object], owner_user_id: int | No
                         active=1,
                         last_absent_at=NULL,
                         assignment_fingerprint=excluded.assignment_fingerprint
+                    WHERE julianday(excluded.last_seen_at) >= julianday(deputy_schedule_observations.last_seen_at)
+                      AND (last_absent_at IS NULL OR julianday(excluded.last_seen_at) > julianday(last_absent_at))
                     """,
                     (
                         source_shift_id, observer_key, owner_user_id, captured_at, captured_at,
                         schedule_assignment_fingerprint(values),
                     ),
                 )
+                if stale:
+                    # A late observer still owns its observation, never a replacement.
+                    continue
                 _retire_positive_schedule_replacements(
                     conn,
                     values,
@@ -9217,6 +9228,8 @@ def save_deputy_web_schedule(payload: dict[str, object], owner_user_id: int | No
                         "UPDATE deputy_schedule_observations SET active=0,last_absent_at=? WHERE source_shift_id=? AND observer_key=?",
                         (captured_at, source_shift_id, legacy_key),
                     )
+            if stale:
+                continue
             employee_id = _optional_int(shift.get("employee"))
             employee_name = str(shift.get("employeeName") or "").strip()
             if employee_id is not None and employee_name:
@@ -10026,6 +10039,14 @@ def _save_personal_capture_coverage(
     }
     employee = _optional_int(payload.get("authenticated_employee_id"))
     trusted = _authenticated_employee_id_conn(conn, owner_user_id) or _canonical_employee_id_conn(conn, owner_user_id)
+    # A verified week can include already locked days. Count their returned
+    # IDs without moving their historical last_seen_at forward.
+    published_uids = {
+        f"deputy-web:{owner_user_id}:{row['id']}": str(row.get("start") or "")[:10]
+        for row in payload.get("extracted_shifts") or []
+        if isinstance(row, dict) and row.get("id") and row.get("isPublished") is True
+        and _optional_int(row.get("employee")) == employee and not _deputy_shift_cancelled(row)
+    }
     processed_missing_evidence: set[int] = set()
     for coverage in payload.get("own_roster_coverage") or []:
         if not isinstance(coverage, dict):
@@ -10043,18 +10064,18 @@ def _save_personal_capture_coverage(
         # Recheck the actual persisted positives, not just the reported count.
         window_ids = {
             row["source_shift_uid"] for row in conn.execute(
-                """SELECT source_shift_uid FROM deputy_personal_assignment_evidence
+                """SELECT source_shift_uid, date FROM deputy_personal_assignment_evidence
                    WHERE owner_user_id=? AND deputy_employee_id=? AND date BETWEEN ? AND ?
-                     AND last_seen_at=? AND status='confirmed'""",
+                     AND ((last_seen_at=? AND status='confirmed') OR status='historical_locked')""",
                 (owner_user_id, employee, start_date, end_date, captured_at),
-            )
+            ) if published_uids.get(row["source_shift_uid"]) == row["date"]
         } if status == "complete" else set()
         complete = (
             status == "complete" and coverage.get("pagination_complete") is True
             and payload.get("personal_capture_success") is not False
             and employee is not None and employee > 0 and trusted in (None, employee)
             and _optional_int(coverage.get("employee_id")) == employee
-            and 0 <= span < 7 and 0 < returned == len(window_ids & seen_uids)
+            and 0 <= span < 7 and 0 < returned == len(window_ids)
         )
         if status == "complete" and not complete:
             status = "partial"
@@ -10527,6 +10548,14 @@ def _find_existing_shift_for_web(
     ).fetchone()
 
 
+def _deputy_shift_cancelled(shift: dict[str, object]) -> bool:
+    status = str(shift.get("status") or shift.get("Status") or "").strip().casefold()
+    return status in {"cancelled", "canceled", "deleted", "removed"} or any(
+        str(shift.get(key)).strip().casefold() in {"1", "true"}
+        for key in ("isDeleted", "deleted", "isCancelled", "cancelled")
+    )
+
+
 def _deputy_web_shift_values(
     shift: dict[str, object],
     area_lookup: dict[str, dict[str, object]],
@@ -10576,16 +10605,8 @@ def _deputy_web_shift_values(
     raw_hours = round((end_dt - start_dt).total_seconds() / 3600, 2)
     break_minutes = 0
     paid_hours = raw_hours
-    status_text = str(shift.get("status") or shift.get("Status") or "").strip().lower()
-    is_cancelled = bool(
-        shift.get("isDeleted")
-        or shift.get("deleted")
-        or shift.get("isCancelled")
-        or shift.get("cancelled")
-        or status_text in {"cancelled", "canceled", "deleted", "removed"}
-    )
     source_status = "published" if shift.get("isPublished") else "unpublished"
-    if is_cancelled:
+    if _deputy_shift_cancelled(shift):
         source_status = "cancelled"
     elif (
         shift.get("isOpen")
@@ -10858,7 +10879,8 @@ def _reconcile_effective_personal_rosters_conn(
                 )
                 counts["filled"] += 1
                 continue
-            if existing["historical_locked_at"] or _shift_payload_source(existing) != "deputy_shared_effective_roster":
+            if (existing["historical_locked_at"] or _shift_payload_source(existing) != "deputy_shared_effective_roster"
+                    or _capture_is_newer(existing["last_synced_at"], reconciled_at)):
                 continue
             existing_payload = _json_loads_dict(str(existing["source_payload"] or ""))
             existing_effective = (

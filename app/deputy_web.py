@@ -779,13 +779,22 @@ def _verified_personal_window(
                 or not 0 <= (end.date() - start.date()).days < 7):
             return False
         ids = set()
+        totals = []
         for index, page in enumerate(pages):
             if not _is_successful_personal_shift_response(200, page) or not page["data"]:
                 return False
             if bool(page.get("nextCursor")) != (index + 1 < len(pages)):
                 return False
-            if any(page.get(key) for key in ("truncated", "partial", "hasMore", "nextPage")):
-                return False
+            for info in (page, page.get("metadata"), page.get("pagination")):
+                if not isinstance(info, dict):
+                    continue
+                if any(info.get(key) for key in ("truncated", "partial", "hasMore", "nextPage")):
+                    return False
+                if info is not page and info.get("nextCursor"):
+                    return False
+                for key in ("total", "totalCount"):
+                    if key in info:
+                        totals.append(int(info[key]))
             for row in page["data"]:
                 if (not isinstance(row, dict) or str(row.get("employee")) != employee
                         or not str(row.get("id")).isdigit() or int(row["id"]) <= 0
@@ -795,7 +804,7 @@ def _verified_personal_window(
                 if not start <= begin <= end or finish <= begin:
                     return False
                 ids.add(str(row["id"]))
-        return all(int(page.get("total", len(ids))) == len(ids) for page in pages)
+        return all(total == len(ids) for total in totals)
     except (TypeError, ValueError, OverflowError):
         return False
 
@@ -1265,7 +1274,7 @@ async def run_deputy_web_capture(
                               });
                               let body = null;
                               try { body = await response.json(); } catch (error) {}
-                              return { ok: response.ok, status: response.status, body };
+                              return { ok: response.status === 200, status: response.status, body };
                             }
                             """,
                             path,
@@ -1968,7 +1977,7 @@ async def run_deputy_web_capture(
                                 observed_end = observed_end.astimezone(settings.timezone)
                                 observed_personal_windows.append((observed_start, observed_end))
                                 verified = (
-                                    response.request.method.upper() == "GET"
+                                    response.status == 200 and response.request.method.upper() == "GET"
                                     and len(query_items) == len(query_params)
                                     and _verified_personal_window(
                                         query_params, [data], captured_employee_id, settings.timezone,
