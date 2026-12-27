@@ -159,9 +159,11 @@ def _group_deputy_notification_workdays(
     structured_rows: list[dict[str, object]] = []
     preceding_rows: list[dict[str, object]] = []
     identity: dict[str, object] = {}
+    own_way_ids: set[str] = set()
     dates = sorted({str(row.get("date") or "") for row in shifts if row.get("date")})
     if user_id is not None and dates:
         previous_date = (date.fromisoformat(dates[0]) - timedelta(days=1)).isoformat()
+        own_way_ids = _self_travel_event_ids(user_id, dates[0], dates[-1], kind="deputy_shift")
         with get_connection() as conn:
             structured_rows = [dict(row) for row in fetch_deputy_schedule_between(previous_date, dates[-1])]
             preceding_rows = [dict(row) for row in filter_visible_personal_shift_rows(conn.execute(
@@ -184,16 +186,19 @@ def _group_deputy_notification_workdays(
     result = []
     for workday in interpret_deputy_workdays(
         shifts, structured_rows=structured_rows, person_identity=identity,
-        identity_records=crew_identity_records(), preceding_rows=preceding_rows,
+        identity_records=crew_identity_records(), preceding_rows=preceding_rows + shifts,
         preceding_structured_rows=structured_rows,
     ):
         evidence = list(workday.get("structured_deputy_evidence") or [])
+        # Schedule context must not create owner change flags or cancel a reminder.
+        evidence = [row for row in evidence if "source_uid" in row] or evidence
         item = dict(evidence[0]) if evidence else {}
+        own_way = any(str(row.get("id")) in own_way_ids for row in evidence)
         item.update({
             "date": workday["date"],
             "notification_location": workday["location"],
             "notification_role": workday["production_position"],
-            "notification_transport": workday["vehicle"],
+            "notification_transport": "Making own way" if own_way else workday["vehicle"],
             "notification_rostered_start": workday["rostered_start"],
             "notification_workday_id": workday["logical_workday_id"],
             "changed_since_viewed": max((int(row.get("changed_since_viewed") or 0) for row in evidence), default=0),
@@ -202,10 +207,11 @@ def _group_deputy_notification_workdays(
         for field in ("first_seen_at", "last_changed_at", "last_synced_at"):
             item[field] = max((str(row.get(field) or "") for row in evidence), default="")
         evidence_ids = {
-            str(row.get("source_shift_id") or "") for row in evidence
-            if str(row.get("source_shift_id") or "")
+            str(row.get("source_uid") or row.get("source_shift_id") or "").rsplit(":", 1)[-1]
+            for row in evidence
         }
-        if evidence_ids and evidence_ids.issubset(notification_baseline_ids):
+        if (evidence_ids and evidence_ids.issubset(notification_baseline_ids)
+                and not item["deleted_from_source"] and not item["changed_since_viewed"]):
             # Initial 0.5.24 reconciliation exposes already-known shared work for
             # reminders without manufacturing a historical "new assignment" alert.
             item["changed_since_viewed"] = 0
@@ -332,15 +338,17 @@ def _manual_effective_values(
     return location, role, start, _manual_transport(assignment, own_way)
 
 
-def _self_travel_event_ids(user_id: int, start_date: str, end_date: str) -> set[str]:
+def _self_travel_event_ids(
+    user_id: int, start_date: str, end_date: str, *, kind: str = "manual_workday",
+) -> set[str]:
     with get_connection() as conn:
         return {
             str(row["event_id"])
             for row in conn.execute(
                 """SELECT event_id FROM user_event_transport_preferences
-                   WHERE user_id=? AND event_kind='manual_workday' AND self_travel=1
+                   WHERE user_id=? AND event_kind=? AND self_travel=1
                      AND event_date BETWEEN ? AND ?""",
-                (user_id, start_date, end_date),
+                (user_id, kind, start_date, end_date),
             ).fetchall()
         }
 
@@ -644,14 +652,14 @@ def generate_due_notifications(now: datetime | None = None) -> dict[str, int]:
             )
             for days, field, kind in ((1, "night_before", "night_before"), (2, "two_days_before", "two_days_before")):
                 due = datetime.combine(event_date - timedelta(days=days), reminder_at, settings.timezone)
-                if pref.get(field) and due <= now < due + timedelta(days=1):
+                if not shift["deleted_from_source"] and pref.get(field) and due <= now < due + timedelta(days=1):
                     created["reminders"] += int(queue_notification(
                         user_id=user_id, event_type=kind, workday_kind="deputy", workday_id=str(shift["notification_workday_id"]),
                         event_date=event_date.isoformat(), title=title, body=body,
                         target_url=f"/day/{event_date.isoformat()}", scheduled_at=due,
                         revision=f"{kind}:{event_date.isoformat()}",
                     ))
-            if pref.get("one_hour_before") and start:
+            if not shift["deleted_from_source"] and pref.get("one_hour_before") and start:
                 due = datetime.combine(event_date, time.fromisoformat(start), settings.timezone) - timedelta(hours=1)
                 if due <= now < due + timedelta(minutes=15):
                     created["reminders"] += int(queue_notification(
@@ -675,7 +683,18 @@ def generate_due_notifications(now: datetime | None = None) -> dict[str, int]:
                     continue
                 within_24h = timedelta(0) <= event_at - now <= timedelta(hours=24)
                 if not within_24h or pref.get("changes_within_24h"):
-                    changed_at = str(shift.get("last_changed_at") or shift.get("last_synced_at") or "")
+                    # Only a newer owner-side operational change can re-alert.
+                    # Cover previously queued revisions whose vehicle was interpreted differently.
+                    with get_connection() as conn:
+                        sent = conn.execute(
+                            """SELECT 1 FROM notification_events
+                               WHERE app_user_id=? AND event_type='change' AND workday_kind='deputy'
+                                 AND workday_id=? AND julianday(scheduled_at)>=julianday(?) LIMIT 1""",
+                            (user_id, shift["notification_workday_id"], changed_at_value.isoformat()),
+                        ).fetchone()
+                    if sent:
+                        continue
+                    changed_at = changed_at_value.isoformat()
                     _, changed_body = compact_push_payload(
                         event_date=event_date, location=location, role=role, start=start,
                         transport=transport, change=True, cancelled=bool(shift.get("deleted_from_source")),
@@ -684,7 +703,7 @@ def generate_due_notifications(now: datetime | None = None) -> dict[str, int]:
                         user_id=user_id, event_type="change", workday_kind="deputy", workday_id=str(shift["notification_workday_id"]),
                         event_date=event_date.isoformat(), title=title, body=changed_body,
                         target_url=f"/day/{event_date.isoformat()}", scheduled_at=now,
-                        revision=hashlib.sha256(f"{changed_at}|{location}|{role}|{start}|{transport}|{shift.get('deleted_from_source')}".encode()).hexdigest(),
+                        revision=f"{changed_at}|{shift.get('deleted_from_source')}",
                     ))
         if pref.get("weekly_digest") and now.weekday() == 0 and now.time() >= reminder_at:
             with get_connection() as conn:

@@ -75,7 +75,8 @@ class Lifecycle(unittest.TestCase):
             return web._verified_personal_window(params, pages, "17", start.tzinfo)
         self.assertTrue(complete([body]))
         for bad in (dict(data=[]), dict(success=False), dict(nextCursor="next"),
-                    dict(data=[{**OLD, "employee": 18}]), dict(data=[{}]), dict(hasMore=True)):
+                    dict(data=[{**OLD, "employee": 18}]), dict(data=[{}]), dict(hasMore=True),
+                    dict(metadata={"total": 3}), dict(metadata={"nextCursor": "later"})):
             self.assertFalse(complete([{**body, **bad}]))
         for query in (dict(employee="18"), dict(cursor="later"), dict(area="1"),
                       dict(published="FALSE"), dict(start=NOW.isoformat())):
@@ -104,10 +105,41 @@ class Lifecycle(unittest.TestCase):
         save(2, [{**OLD, "isCancelled": True}], shared=[{**other, "employee": 17}])
         self.assertEqual(status()[0], "cancelled")
 
+    def test_shared_baseline_and_cancellation(self):
+        from app.notifications import _group_deputy_notification_workdays
+
+        initial = {**OLD, "employeeName": "A", "note": "OB"}
+        save(0, [], shared=[initial])
+        item, = _group_deputy_notification_workdays([dict(r) for r in db.fetch_shifts_for_date(DAY, 1)], 1)
+        self.assertFalse(item["first_seen_at"])
+        self.assertEqual(item["notification_transport"], "OB")
+        save(1, [], shared=[{**initial, "isCancelled": True}])
+        self.assertTrue(db.fetch_shifts_for_date(DAY, 1)[0]["deleted_from_source"])
+
+    def test_shared_replay(self):
+        latest = {**OLD, "employeeName": "A", "note": "OB"}
+        save(2, [], shared=[latest])
+        save(1, [], shared=[{**latest, "note": ""}])
+        self.assertEqual(db.fetch_deputy_schedule_for_date(DAY)[0]["note"], "OB")
+
+    def test_current_week_spans_completed_work(self):
+        completed = shift(42557, "Travel then Overnighter", "12:00", "17:00", 15, 105, note="Rav91")
+        save(0, [OLD, completed])
+        db.lock_completed_events(now=NOW.replace(day=16))
+        for minute in (2881, 2882):
+            save(minute, [completed, *PAIR], [{**WINDOW, "records_returned": 3}])
+        self.assertEqual(status(), ("cancelled", 2))
+        row, = db.fetch_personal_assignment_evidence_for_date("2026-12-15")
+        self.assertEqual(row["status"], "historical_locked")
+        self.assertEqual(row["last_seen_at"], NOW.isoformat())
+
     def test_sequence(self):
         save(0, [OLD])
         two = [WINDOW, {**WINDOW, "start_date": DAY}]
         save(2, PAIR, two)
+        with db.get_connection() as conn:
+            flags = conn.execute("SELECT known_shift_ids_checked FROM deputy_personal_capture_coverage").fetchall()
+            self.assertEqual([r[0] for r in flags], [1, 1])
         save(2, PAIR, two)
         save(1, PAIR, [WINDOW])
         self.assertEqual(status(), ("possibly_missing", 1))
@@ -131,6 +163,13 @@ class Lifecycle(unittest.TestCase):
         with db.get_connection() as conn:
             conn.execute("UPDATE deputy_personal_assignment_evidence SET status='historical_locked'")
         self.assertNotIn("42570", {r["source_shift_id"] for r in db.fetch_personal_assignment_evidence_for_date(DAY)})
+        sql = Path(__file__).with_name("audit_historical_assignments.sql").read_text(encoding="utf-8")
+        with db.get_connection() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            for _ in range(2):
+                suspect, = conn.execute(sql, {"start_date": DAY, "end_date": DAY}).fetchall()
+                self.assertEqual(suspect["review_reason"], "inactive_backing_shift")
+            self.assertEqual(conn.total_changes, 0)
         save(3, [OLD, {**PAIR[1], "areaName": "DIR"}])
         self.assertEqual([r["title"].split()[-1] for r in db.fetch_shifts_for_date(DAY, 1)
                           if not r["deleted_from_source"]], ["684", "SVT"])
@@ -141,6 +180,36 @@ class Lifecycle(unittest.TestCase):
         save(1, PAIR, [WINDOW])
         save(2, PAIR, [WINDOW])
         self.assertEqual(status(), ("historical_locked", 0))
+
+    def test_unchanged_refresh_notification(self):
+        from app.notifications import generate_due_notifications, save_notification_preferences
+
+        save_notification_preferences(1, {"enabled": True, "changes_enabled": True})
+        with db.get_connection() as conn:
+            conn.execute("UPDATE notification_preferences SET updated_at='2026-12-14T08:00:00+13:00'")
+        save(0, [OLD])
+        self.assertEqual(generate_due_notifications(NOW)["changes"], 1)
+        save(1, [OLD])
+        self.assertFalse(generate_due_notifications(NOW + timedelta(minutes=1))["changes"])
+        save(2, [OLD], shared=[{**OLD, "employeeName": "A", "note": "OB"}])
+        self.assertFalse(generate_due_notifications(NOW + timedelta(minutes=2))["changes"])
+        save(3, [{**OLD, "end": DAY + "T22:00:00+13:00"}])
+        self.assertEqual(generate_due_notifications(NOW + timedelta(minutes=3))["changes"], 1)
+
+    def test_cancelled_notification(self):
+        from app.notifications import generate_due_notifications, save_notification_preferences
+
+        save(0, [OLD])
+        save(1, [{**OLD, "isCancelled": True}])
+        save_notification_preferences(1, {"enabled": True, "one_hour_before": True,
+                                          "changes_enabled": True, "changes_within_24h": True})
+        with db.get_connection() as conn:
+            conn.execute("UPDATE notification_preferences SET updated_at='2026-12-14T09:00:30+13:00'")
+        due = NOW.replace(day=17, hour=14)
+        first = generate_due_notifications(due)
+        self.assertEqual(first["changes"], 1)
+        self.assertEqual(first["reminders"], 0)
+        self.assertFalse(any(generate_due_notifications(due).values()))
 
     def test_december(self):
         earlier = shift(42600, "SVT", "10:00", "22:00", 16, 64)
@@ -162,6 +231,13 @@ class Lifecycle(unittest.TestCase):
         active = [s for s in combine_adjacent_shifts([decorate_shift(r) for r in db.fetch_shifts_for_date(DAY, 1)])
                   if not s["deleted_from_source"]]
         self.assertEqual(len(active), 1)
+        from app.interpreted_workdays import interpret_deputy_workdays
+        self.assertEqual(interpret_deputy_workdays(active)[0]["vehicle"], "684")
+        from app.notifications import _group_deputy_notification_workdays
+        groups = _group_deputy_notification_workdays([dict(r) for r in db.fetch_shifts_for_date(DAY, 1)], 1)
+        live, = [g for g in groups if not g["deleted_from_source"]]
+        self.assertEqual((live["notification_rostered_start"], live["notification_transport"]), ("14:45", "684"))
+        self.assertNotIn("CCU1", live["notification_role"])
         self.assertEqual(db.fetch_shifts_for_date("2026-12-24", 1)[0]["raw_hours"], 6)
         self.assertIn("role", {r["field_name"] for r in db.get_shift_changes_for_date("2026-12-16")})
 
