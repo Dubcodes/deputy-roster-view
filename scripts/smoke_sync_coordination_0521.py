@@ -450,6 +450,7 @@ def main() -> None:
     original = {
         name: getattr(scheduler, name)
         for name in (
+            "_now",
             "get_due_user_syncs",
             "active_sync_generation_for_user",
             "claim_sync_generation_member",
@@ -467,6 +468,9 @@ def main() -> None:
     shared_attempted = False
     fake_users = [{"id": 2}, {"id": 1}]
     try:
+        # Stay before this fixture's 23:00 target. Otherwise the daily
+        # watchdog persists a second generation for the simulated members.
+        scheduler._now = lambda _settings: now.replace(hour=12, minute=0, second=0)
         scheduler.get_due_user_syncs = lambda _now, limit=1: fake_users[:limit]
         scheduler.active_sync_generation_for_user = lambda user_id: {
             "generation_id": 88,
