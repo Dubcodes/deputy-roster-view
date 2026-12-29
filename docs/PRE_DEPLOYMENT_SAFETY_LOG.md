@@ -689,3 +689,31 @@ The offline gate passed with 38 Python smoke scripts, both responsive
 suites, fresh and upgrade rehearsals and the assignment collision audit.
 An initial late-evening sync fixture failure was isolated to the test
 clock. The six-member scheduler assertions remain unchanged.
+
+### Historical move rehearsal and mixed captures
+
+Local commits `bc0c79c` and `10d61b0` add the copy-only repair tool and
+the provisional display of paired shared vehicle and production changes.
+See [the operator procedure and evidence limits](ROSTER_INTEGRITY_REVIEW.md).
+
+On a disposable SQLite fixture the 17 December correction excluded just
+the obsolete CCU1 assignment. Daily, weekly and fortnight totals became
+6h45, 33h45 and 63h30. The separate 24 December duty stayed at 9h45.
+The original hash was unchanged. Preview drift stopped the command, replay
+was a no-op and the original remained available for rollback. The synthetic
+database included a recorded pre-lock move and a newer confirmed production
+assignment. No real database was supplied to verify these predicates.
+
+The 31 December fixture now shows the provisional 684 and VT pair as
+11:30–22:00 with a shared update label. A current personal capture clears
+the label. Older or ambiguous observations cannot revise the production
+row. The change adds no requests and does not promote shared details to
+permanent personal history. A subsequent personal capture is still needed
+to confirm the final role before locking.
+
+The offline gate passed with 38 Python smoke scripts including 18 lifecycle
+and 10 shared vehicle tests, JavaScript checks, both responsive suites and
+the assignment collision audit. Fresh and upgrade rehearsals each passed
+twice with integrity OK, zero foreign-key violations and write mode off.
+The copy-only command was also exercised separately on disposable data.
+No live request, notification delivery, in-place repair or release occurred.

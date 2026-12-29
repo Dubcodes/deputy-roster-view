@@ -148,10 +148,10 @@ can be checked against the original rows. No arithmetic was changed.
 - The 10:23 personal response has CCU2 14:00–23:00 on 31 December. The
   16:53 shared response has 684 11:30–13:00 and the same production source
   revised to VT 13:00–22:00. The pasted page pairs the later vehicle with
-  the earlier duty. The local regression reproduces the split while the
-  authenticated row is older. A simulated matching personal refresh yields
-  a combined 10h30, the same total as the split, with different role and
-  finish time. No later personal confirmation for this account was supplied.
+  the earlier duty. The original regression reproduced the split. The
+  candidate now shows the paired shared revision provisionally, followed
+  by the same combined 10h30 when the simulated personal refresh agrees.
+  No later personal confirmation for this account was supplied.
   The 1 January shared shift also moves from 07:45–20:00 to 09:00–20:45.
   Using the afternoon shared durations gives 53h30 for the week across New
   Year, compared with the Month's 54h. Treat that as a comparison pending
@@ -168,7 +168,32 @@ can be checked against the original rows. No arithmetic was changed.
   different times remain visible. These counts do not establish that any
   corresponding alerts were delivered. No history was discarded or rewritten.
 
-## Historical detection and proposed repair
+## Preventing mixed captures
+
+Shared reconciliation fills a missing vehicle immediately and preserves the
+authenticated row when the same production ID is already stored. This could
+leave a one-hour gap and an obsolete CCU2 assignment on the personal calendar.
+The local correction changes the effective read of that pair. It adds no
+Deputy requests and does not update the stored personal shift or its history.
+
+For an unlocked current or future duty, require the same positive employee,
+source duty, date and venue, an overlapping production revision, and a
+shared-derived vehicle ending exactly when the revised duty starts. Both
+published, assigned rows must have matching observation fingerprints from
+one observer at the same newer capture time. Reject conflicting identity,
+competing pairs, mismatched observation provenance and open or inactive rows.
+Keep personal marks, overrides and change flags. Crew reconciliation excludes
+the superseded role while the shared pair is effective.
+
+Month, List, Day and Next Up label the provisional revision. For the 31st,
+the fixture shows 684 11:30–13:00 plus VT 13:00–22:00, one 10h30 workday.
+The reminder input uses the updated duty. A newer personal refresh takes
+precedence and the label clears. A separate 1 January time change without
+a paired vehicle is outside this rule. No provisional value is promoted to
+authenticated history. If the personal capture never catches up, the locked
+record may still need review. No change was made to the hours formula.
+
+## Historical detection and local repair
 
 Use [the diagnostic SELECT](../scripts/audit_historical_assignments.sql)
 only on an explicitly authorised, consistent, closed offline copy. For a
@@ -193,7 +218,76 @@ and no shared discrepancy can escape this query. Separately compare the
 scoped personal roster at lock with independent capture history. A later
 response alone cannot establish what was known before completion.
 
-No repair was applied. For a separately authorised correction:
+### Rehearsal for 17 December
+
+The [offline repair tool](../scripts/repair_historical_assignment.py) was
+tested on disposable synthetic SQLite files only. The supplied extracts
+establish the reported assignment pattern. They cannot establish which
+locked rows and change records exist in a particular installation.
+
+The rehearsal models a documented pre-lock move and subsequent authenticated
+confirmation of the new production duty. These are explicit fixture assumptions.
+The tool additionally requires matching account links, locked personal records,
+an event lock, retained shared vehicle and production records, and a different
+employee holding the old position. The former source must be absent from the
+published assigned schedule in scope. A conflicting or incomplete snapshot,
+ambiguous move or absent confirmation stops the operation. This is an
+operator-reviewed exception for one move. Normal sync still requires its
+existing cancellation or omission evidence.
+
+| Rostered time | Original fixture | Corrected copy |
+| --- | --- | --- |
+| 17 December | 12h45 | 6h45 |
+| 14–20 December | 39h45 | 33h45 |
+| 7–20 December | 69h30 | 63h30 |
+| 24 December | 9h45 | 9h45 |
+
+Only the obsolete shift's deletion flag, capture status and linked evidence
+status change. The cancelled row remains in history. The rehearsal compares
+marks including private notes and timing adjustments, assignment history,
+event locks, schedule observations, shift changes and notification events.
+It also checks the original hash, SQLite integrity, foreign keys and replay.
+
+### Offline operator procedure
+
+Use an explicitly authorised closed disposable copy with no outstanding
+SQLite sidecars. Keep the copy, output directory and receipt outside the
+repository in private local storage. Never run this tool on an active database
+or original backup. No application startup, migration, scheduler or service
+is involved. Supply the verified local owner ID, Deputy IDs, event date
+and location from the reviewed case. Do not infer the local account ID from
+the employee number.
+
+```powershell
+$scope = @(
+    $closedCopy, '--day', $eventDate, '--owner', $localOwnerId,
+    '--employee', $employeeId, '--location', $locationId,
+    '--obsolete', $obsoleteShiftId, '--replacement', $replacementShiftId,
+    '--production', $retainedProductionId, '--vehicle', $retainedVehicleId
+)
+.\.venv\Scripts\python.exe scripts\repair_historical_assignment.py @scope
+```
+
+The default operation is read-only. Review the local shift, evidence and
+move identifiers, the removed and retained windows, status changes and
+selected raw minutes. Those minutes exclude unrelated work, manual entries
+and personal overrides. The reviewed preview hash binds the complete input
+file and scope. A changed file needs another preview. For a separately
+approved local candidate, use the reviewed hash and a new directory.
+
+```powershell
+.\.venv\Scripts\python.exe scripts\repair_historical_assignment.py @scope --output $newDirectory --actor $operatorReference --approval $reviewedPreviewHash
+```
+
+Only use a completed pair of `candidate.sqlite3` and `receipt.json`. Verify
+the receipt's source and candidate SHA-256 hashes before comparison. The
+input is never edited. A corrected input returns `already corrected`.
+An existing output directory cannot be overwritten. For local rollback,
+verify the source hash and resume testing from that original offline image.
+Quarantine any incomplete output or unexpected hash. No production restore,
+installation or in-place update is part of this workflow.
+
+### Requirements for any later production proposal
 
 1. On a disposable copy, verify exact owner, employee, source ID, date,
    location and local row IDs against the lock time, change trail, explicit
@@ -227,7 +321,7 @@ personal overrides.
 The existing virtual environment passed `scripts/release_gate.py --responsive`
 with locally installed Chromium, including 38 offline Python smoke scripts,
 two browser suites, JavaScript checks, fresh and upgrade rehearsals twice,
-and the collision audit. The lifecycle and vehicle suites now contain 25 tests.
+and the collision audit. The lifecycle and vehicle suites now contain 28 tests.
 Fixture clocks are fixed where completion or future-only display matters.
 The simulated two-member sync now runs before its 23:00 daily target.
 Otherwise a late-night test can persist a catch-up batch and interfere with
