@@ -181,6 +181,54 @@ class Lifecycle(unittest.TestCase):
         save(2, PAIR, [WINDOW])
         self.assertEqual(status(), ("historical_locked", 0))
 
+    def test_historical_replacement_with_different_source_id(self):
+        # Shared CCU1 changed hands under a different shift ID. The old
+        # personal row is still active, with no qualifying pre-lock omission.
+        other = shift(42001, "CCU1", "15:15", "21:30")
+        other.update(employee=18, employeeName="B")
+        current = {**PAIR[1], "employeeName": "A"}
+        save(0, [OLD])
+        save(1, PAIR, shared=[other, current])
+        db.lock_completed_events(now=NOW + timedelta(days=6))
+        self.assertEqual(status(), ("historical_locked", 0))
+        sql = Path(__file__).with_name("audit_historical_assignments.sql").read_text(encoding="utf-8")
+        with db.get_connection() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            suspect, = conn.execute(sql, {"start_date": DAY, "end_date": DAY}).fetchall()
+            self.assertEqual(suspect["review_reason"], "check_position_change")
+            self.assertEqual(suspect["missing_capture_count"], 0)
+            self.assertEqual(conn.total_changes, 0)
+        self.assertEqual(build_timesheet_summary(date(2026, 12, 20), 1)["total"], 12.75)
+
+    def test_historical_vehicle_alone_does_not_prove_position_change(self):
+        other = {**shift(42001, "CCU1", "15:15", "21:30"), "employee": 18, "employeeName": "B"}
+        vehicle = {**shift(42002, "684", "15:00", "16:00"), "employeeName": "A"}
+        save(0, [OLD, vehicle], shared=[other, vehicle])
+        db.lock_completed_events(now=NOW + timedelta(days=6))
+        self.assertEqual(status(), ("historical_locked", 0))
+        sql = Path(__file__).with_name("audit_historical_assignments.sql").read_text(encoding="utf-8")
+        with db.get_connection() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            self.assertEqual(conn.execute(sql, {"start_date": DAY, "end_date": DAY}).fetchall(), [])
+
+    def test_later_shared_lead_in_and_personal_role_refresh(self):
+        earlier = shift(41010, "CCU2", "14:00", "23:00", 31, 20)
+        vehicle = shift(41011, "684", "11:30", "13:00", 31, 20, employeeName="A")
+        revised = shift(41010, "VT", "13:00", "22:00", 31, 20, employeeName="A")
+        revised["area"] = 41012
+        save(0, [earlier])
+        save(1, [], shared=[vehicle, revised])
+        def active():
+            return combine_adjacent_shifts([decorate_shift(r) for r in db.fetch_shifts_for_date("2026-12-31", 1)
+                                            if not r["deleted_from_source"]])
+        split = active()
+        self.assertEqual(len(split), 2)
+        self.assertIn("CCU2", split[1]["title"])
+        save(2, [vehicle, revised])
+        combined, = active()
+        self.assertIn("VT", combined["title"])
+        self.assertEqual(combined["raw_hours"], 10.5)
+
     def test_unchanged_refresh_notification(self):
         from app.notifications import generate_due_notifications, save_notification_preferences
 
@@ -240,6 +288,33 @@ class Lifecycle(unittest.TestCase):
         self.assertNotIn("CCU1", live["notification_role"])
         self.assertEqual(db.fetch_shifts_for_date("2026-12-24", 1)[0]["raw_hours"], 6)
         self.assertIn("role", {r["field_name"] for r in db.get_shift_changes_for_date("2026-12-16")})
+
+    def test_full_fortnight_and_separate_later_duty(self):
+        save(0, [OLD, shift(41001, "DIR", "12:00", "21:30", 10, 66),
+                 shift(41002, "CCU2", "11:30", "21:30", 11, 67),
+                 shift(41003, "DIR", "08:15", "18:30", 12, 68),
+                 shift(42949, "CCU1", "15:00", "21:00", 24)])
+        week = [shift(41004, "Travel then Overnighter", "12:00", "17:00", 15, 105),
+                shift(41005, "Sound", "11:00", "23:00", 16, 59), *PAIR,
+                shift(41006, "684", "11:00", "12:00", 18, 69),
+                shift(41007, "DIR", "12:00", "21:00", 18, 69)]
+        window = {**WINDOW, "records_returned": len(week)}
+        save(1, week, [window])
+        before = build_timesheet_summary(date(2026, 12, 20), 1)
+        self.assertEqual(before["total"], 69.5)
+        self.assertEqual(sum(day["total"] for day in before["days"][7:]), 39.75)
+        save(2, week, [window])
+        after = build_timesheet_summary(date(2026, 12, 20), 1)
+        self.assertEqual([day["total"] for day in after["days"][:7]], [0, 0, 0, 9.5, 10, 10.25, 0])
+        self.assertEqual(sum(day["total"] for day in after["days"][7:]), 33.75)
+        self.assertEqual(after["total"], 63.5)
+        save(3, [shift(41008, "Rav91", "11:15", "11:45", 24),
+                 shift(42949, "CCU1", "11:45", "21:00", 24)])
+        later = build_timesheet_summary(date(2027, 1, 3), 1)
+        duty = next(day for day in later["days"] if day["iso"] == "2026-12-24")
+        self.assertEqual(duty["total"], 9.75)
+        self.assertEqual(len(duty["shifts"]), 1)
+        self.assertIn("CCU1", duty["shifts"][0]["title"])
 
 
 if __name__ == "__main__":
