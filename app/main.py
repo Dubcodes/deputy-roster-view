@@ -4361,15 +4361,8 @@ def reconcile_personal_assignment_evidence(
                 "possibly_missing": str(evidence.get("status") or "") == "possibly_missing",
             })
             continue
-        same_person = (
-            evidence_employee_id is not None
-            and safe_int(shared.get("employee_id")) == evidence_employee_id
-        ) or (
-            evidence.get("canonical_person_id") is not None
-            and schedule_label_key(str(shared.get("employee_name") or ""))
-            == schedule_label_key(employee_name)
-        )
-        if same_person:
+        # Reuse the ID match above. A replacement can have the same display name.
+        if identity_match is not None:
             shared["personal_evidence"] = True
             continue
         shared["assignment_conflict"] = True

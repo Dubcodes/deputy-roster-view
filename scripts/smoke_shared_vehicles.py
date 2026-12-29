@@ -162,6 +162,30 @@ class SharedVehicles(unittest.TestCase):
         self.assertEqual(interpret_deputy_workdays([{**race, "vehicle_label": "685"}], person_identity=PERSON,
                          preceding_structured_rows=[linked])[0]["vehicle"], "685")
 
+    def test_ten_travellers(self):
+        from app.main import apply_crew_vehicles, schedule_people
+
+        vehicles = ["OB", "Rav91", "685", "Rav91", "685", "Tender", "685", "Rav91", "Rav91", "685"]
+        rows = [shared(source_shift_id=3000+i, employee_id=100+i, employee_name=f"Traveller {i}",
+                       note=label) for i, label in enumerate(vehicles)]
+        people = schedule_people(rows)
+        apply_crew_vehicles(people, rows, [], [])
+        self.assertEqual(len(people), 10)
+        self.assertEqual({p["employee_id"]: p["vehicle_label"] for p in people},
+                         dict(enumerate(vehicles, 100)))
+
+    def test_replacement_with_same_display_name(self):
+        from app.main import reconcile_personal_assignment_evidence
+
+        shared_person = {"employee_id": 22, "employee_name": "Alpha", "position_label": "CCU1",
+                         "canonical_person_id": 2, "vehicle_label": "OB"}
+        personal = {"deputy_employee_id": 17, "employee_name": "Alpha", "position_label": "CCU1",
+                    "canonical_person_id": 1, "evidence_type": "production_position"}
+        reconcile_personal_assignment_evidence([shared_person], [personal])
+        self.assertTrue(shared_person.get("assignment_conflict"))
+        self.assertFalse(shared_person.get("personal_evidence"))
+        self.assertEqual((shared_person["employee_id"], shared_person["vehicle_label"]), (22, "OB"))
+
     def test_self_travel(self):
         shifts = [dict(r) for r in db.fetch_shifts_for_date(DAY, 1)]
         with db.get_connection() as conn:
