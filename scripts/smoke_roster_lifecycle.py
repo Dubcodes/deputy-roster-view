@@ -211,6 +211,82 @@ class Lifecycle(unittest.TestCase):
             conn.execute("PRAGMA query_only=ON")
             self.assertEqual(conn.execute(sql, {"start_date": DAY, "end_date": DAY}).fetchall(), [])
 
+    def test_offline_historical_repair(self):
+        import json
+        import sqlite3
+        from contextlib import closing
+        from dataclasses import replace
+        from scripts.repair_historical_assignment import Scope, digest, repair
+
+        source = Path(os.environ["DB_PATH"])
+        output = source.parent / "repair-result"
+        case = Scope(DAY, 1, 17, 121, 42570, 42569, 42568, 43799)
+        save(0, [OLD, shift(41001, "DIR", "12:00", "21:30", 10, 66),
+                 shift(41002, "CCU2", "11:30", "21:30", 11, 67),
+                 shift(41003, "DIR", "08:15", "18:30", 12, 68),
+                 shift(41004, "Travel then Overnighter", "12:00", "17:00", 15, 105),
+                 shift(41005, "Sound", "11:00", "23:00", 16, 59),
+                 shift(41006, "684", "11:00", "12:00", 18, 69),
+                 shift(41007, "DIR", "12:00", "21:00", 18, 69),
+                 shift(41008, "Rav91", "11:15", "11:45", 24),
+                 shift(42949, "CCU1", "11:45", "21:00", 24)])
+        other = {**shift(42569, "CCU1", "15:15", "21:30"), "employee": 18, "employeeName": "B"}
+        save(2900, PAIR, shared=[other, *[{**r, "employeeName": "A"} for r in PAIR]])
+        db.lock_completed_events(now=NOW + timedelta(days=6))
+        with self.assertRaisesRegex(ValueError, "move"):
+            repair(source, case)
+        with closing(db.get_connection()) as conn, conn:
+            conn.execute("""INSERT INTO deputy_schedule_event_changes
+                (group_id,change_key,change_type,date,area_location_id,event_start_at,event_end_at,
+                 old_positions,new_positions,old_employee_id,new_employee_id,changed_at,display_summary)
+                VALUES ('group','change','move',?,121,?,?,'["CCU1"]','["Sound/VT"]',17,17,
+                        '2026-12-15T21:47:00+13:00','fixture')""", (DAY, OLD["start"], PAIR[1]["end"]))
+            conn.execute("""INSERT INTO shift_marks (shift_id,checked,private_note,personal_start_time)
+                            SELECT id,1,'private fixture','15:00' FROM shifts WHERE source_uid='deputy-web:1:42570'""")
+        before = build_timesheet_summary(date(2026, 12, 20), 1)
+        before_hash = digest(source)
+        self.assertEqual((before["days"][10]["total"], before["total"]), (12.75, 69.5))
+        for wrong in (replace(case, owner=2), replace(case, employee=18), replace(case, location=122),
+                      replace(case, day="2026-12-24"), replace(case, obsolete=42949)):
+            with self.assertRaises(ValueError):
+                repair(source, wrong)
+        preview = repair(source, case)
+        self.assertEqual(digest(source), before_hash)
+        self.assertEqual(preview["result"], "preview")
+        self.assertEqual(preview["review"]["selected_minutes_before"], 765)
+        self.assertEqual(preview["review"]["selected_minutes_after"], 405)
+        with self.assertRaises(ValueError):
+            repair(source, case, output=output, actor="fixture", approval="stale")
+        self.assertFalse(output.exists())
+        result = repair(source, case, output=output, actor="fixture", approval=preview["preview_sha256"])
+        self.assertEqual(digest(source), before_hash)
+        self.assertEqual(json.loads((output / "receipt.json").read_text()), result)
+        self.assertNotIn("private fixture", json.dumps(result))
+        candidate = output / "candidate.sqlite3"
+        self.assertEqual(result["candidate_sha256"], digest(candidate))
+        self.assertEqual(repair(candidate, case)["result"], "already corrected")
+        self.assertEqual(digest(candidate), result["candidate_sha256"])
+        with self.assertRaises(FileExistsError):
+            repair(source, case, output=output, actor="fixture", approval=preview["preview_sha256"])
+        with patch.dict(os.environ, DB_PATH=str(candidate)):
+            db.get_settings.cache_clear()
+            after = build_timesheet_summary(date(2026, 12, 20), 1)
+            self.assertEqual((after["days"][10]["total"], after["total"]), (6.75, 63.5))
+            self.assertEqual(sum(d["total"] for d in after["days"][7:]), 33.75)
+            self.assertEqual(status(), ("cancelled", 0))
+            self.assertNotIn("42570", {r["source_shift_id"] for r in db.fetch_personal_assignment_evidence_for_date(DAY)})
+            self.assertEqual(sum(r["raw_hours"] for r in db.fetch_shifts_for_date("2026-12-24", 1)), 9.75)
+            with closing(sqlite3.connect(candidate)) as conn, closing(sqlite3.connect(
+                source.as_uri() + "?mode=ro&immutable=1", uri=True
+            )) as original:
+                for table in ("shift_marks", "shift_changes", "deputy_event_locks", "deputy_schedule_event_changes",
+                              "deputy_schedule_shifts", "deputy_schedule_observations", "notification_events"):
+                    self.assertEqual(conn.execute(f"SELECT * FROM {table}").fetchall(),
+                                     original.execute(f"SELECT * FROM {table}").fetchall())
+        db.get_settings.cache_clear()
+        self.assertEqual(digest(source), before_hash)
+        self.assertEqual(build_timesheet_summary(date(2026, 12, 20), 1)["total"], 69.5)
+
     def test_later_shared_lead_in_and_personal_role_refresh(self):
         earlier = shift(41010, "CCU2", "14:00", "23:00", 31, 20)
         vehicle = shift(41011, "684", "11:30", "13:00", 31, 20, employeeName="A")
