@@ -1,9 +1,10 @@
 # Roster integrity and shared vehicles
 
 Local review of `50fa5b7` against `8534300` and the candidate on
-`fix/roster-integrity-and-global-vehicles`. All examples below use synthetic
-data. No closed production backup was supplied. The reports about December
-describe the expected assignments. The exact capture sequence remains unknown.
+`fix/roster-integrity-and-global-vehicles`. Tests use synthetic or sanitised
+data. The follow-up uses the supplied 29 December Month, Day and diagnostic
+text. No closed production backup was supplied. The pre-lock capture sequence
+remains unknown.
 
 ## Comparison
 
@@ -102,20 +103,70 @@ Notification tests inspect the local queue without delivering messages.
 
 | Date | Result with the supplied work |
 | --- | --- |
+| 10 Dec | Director 12:00 start, 9h30 |
+| 11 Dec | CCU2 11:30 start, 10h |
 | 12 Dec | Director 08:15–18:30, 10h15, 684 retained |
 | 15 Dec | Travel 12:00–17:00, 5h, owner Rav91 |
 | 16 Dec | SVT changed to Sound 11:00–23:00, 12h. Timing text supplies no vehicle |
 | 17 Dec | 12h45 becomes 6h45 after verified retirement. 684 14:45–15:15 and SVT 15:15–21:30 combine |
 | 18 Dec | 684 and DIR 11:00–21:00, 10h |
-| 24 Dec | Separate CCU1 15:00–21:00, 6h preserved |
+| 24 Dec | Separate CCU1 initially 15:00–21:00. Later Rav91 11:15–11:45 and CCU1 11:45–21:00 give 9h45 |
 
-14–20 December falls from 39h45 to 33h45. The itemised 7–20 December
-work falls from 50h to 44h. Another 19h30 of entries is needed to verify
-63h30. For 23 November–6 December, synthetic daily values and the fortnight
+The two additional entries account for the outstanding 19h30. The first
+week totals 29h45. With the obsolete assignment still counted, the second
+week totals 39h45 and the fortnight 69h30. With two qualifying omissions
+before lock, the simulated timesheet instead totals 33h45 for the second
+week and **63h30 for 7–20 December**. The pasted Month provides weekly
+values. The fortnight is calculated from those values.
+
+For 23 November–6 December, synthetic daily values and the fortnight
 both summed to 78h30. A 30-minute personal finish adjustment reduced both
 to 78h. The reported mismatch was not reproduced. Timesheets sum the daily
 values. Personal times, roster duration, paid fallback and minute formatting
 can be checked against the original rows. No arithmetic was changed.
+
+## What the 29 December diagnostics establish
+
+- The 10:23 personal GET covered 28 December through 3 January. The six
+  published rows, request parameters and terminal cursor passed the local
+  window validator. There is no personal window here covering 17 December.
+  The limited-coverage banner is triggered by any active shared supplement
+  for the account. It does not identify which day was supplemented.
+- Both shared schedules at 10:17 and 16:53 agree on the relevant 15–17
+  and 24 December duties. In Cambridge the published CCU1 belongs to a
+  different employee under a different shift ID. The obsolete personal
+  source is absent. This corroborates the recorded change of position and
+  the six-hour error. These are shared observations after completion.
+  Neither qualifies as a pre-lock personal omission. The Day page still
+  shows three published blocks, so hiding a cancelled crew label alone
+  cannot correct the displayed hours.
+- Sanitised replay of each shared schedule produced ten Travel participants,
+  four with Rav91, four with 685, one with OB and one with Tender. All ten
+  employee IDs also match the next day's ten Ruakaka positions. This
+  supports a common trip. The records do not specify whether the return
+  allocation stayed the same. Retain the conservative carryover rule.
+- The 10:23 personal response has CCU2 14:00–23:00 on 31 December. The
+  16:53 shared response has 684 11:30–13:00 and the same production source
+  revised to VT 13:00–22:00. The pasted page pairs the later vehicle with
+  the earlier duty. The local regression reproduces the split while the
+  authenticated row is older. A simulated matching personal refresh yields
+  a combined 10h30, the same total as the split, with different role and
+  finish time. No later personal confirmation for this account was supplied.
+  The 1 January shared shift also moves from 07:45–20:00 to 09:00–20:45.
+  Using the afternoon shared durations gives 53h30 for the week across New
+  Year, compared with the Month's 54h. Treat that as a comparison pending
+  personal confirmation. The Month's Open indicator refers to availability
+  on that day and does not classify the user's own assignments.
+- A separate synthetic reproduction showed that an identical display name
+  could hide a conflict between different employee IDs. Reconciliation now
+  reuses the employee or canonical identity match. No name comparison can
+  override conflicting IDs in this decision.
+- The two Day extracts also include extensive repeated crew history. Of
+  1,280 individual crew lines on 17 December, 1,278 mention TBC. On 31
+  December, 984 of 991 mention TBC. The history view compares changes by
+  timestamp as well as position and assignees. Repeated transitions at
+  different times remain visible. These counts do not establish that any
+  corresponding alerts were delivered. No history was discarded or rewritten.
 
 ## Historical detection and proposed repair
 
@@ -130,6 +181,13 @@ The synthetic regression executes it twice with zero changes.
 
 Review flags include missing or inactive backing rows, omission counts
 and a different published assignee for the same source, date and location.
+The additional `check_position_change` flag detects a missing shared source
+when a different person holds that position under another ID and the owner
+has a second locked production role confirmed by the shared schedule at
+the same venue and overlapping time. A vehicle alone does not qualify.
+Legitimate multi-role or multi-seat work can also match. Inspect the original
+history before deciding. If the replacement never reached the stored shared
+schedule, compare the scoped rows to the separately supplied evidence.
 A single omission is insufficient. An active stale row with zero omissions
 and no shared discrepancy can escape this query. Separately compare the
 scoped personal roster at lock with independent capture history. A later
@@ -158,19 +216,22 @@ No repair was applied. For a separately authorised correction:
 
 ## Remaining evidence and checks
 
-Obtain sanitised request shapes, pagination and counts, independent capture
-times, owner and assignment continuity, and lock order for Cambridge. For
-Travel, obtain a fresh authorised shared snapshot from the relevant period
-and a destination or itinerary link. The later personal refresh reused
-shared data. The final shared allocations cannot be inferred. For totals,
-obtain the missing dates and original daily durations, breaks, paid values,
-manual entries and personal overrides.
+For Cambridge, obtain the pre-lock personal windows, timestamps, counts,
+pagination, owner continuity, lock order and stored assignment states.
+For return Travel, confirm the vehicle allocation rule or obtain explicit
+itinerary evidence. For the New Year week, compare a subsequent personal
+response with the afternoon schedule. For the earlier November fortnight,
+obtain original daily durations, breaks, paid values, manual entries and
+personal overrides.
 
 The existing virtual environment passed `scripts/release_gate.py --responsive`
 with locally installed Chromium, including 38 offline Python smoke scripts,
 two browser suites, JavaScript checks, fresh and upgrade rehearsals twice,
-and the collision audit. The new lifecycle and vehicle suites contain 19 tests.
+and the collision audit. The lifecycle and vehicle suites now contain 25 tests.
 Fixture clocks are fixed where completion or future-only display matters.
+The simulated two-member sync now runs before its 23:00 daily target.
+Otherwise a late-night test can persist a catch-up batch and interfere with
+the six-member test. The separate daily watchdog checks remain in place.
 The gate now supplies temporary fallback data paths. The original combined
 vehicle smoke could open the default local catalogue during baseline testing.
 The local SQLite file's modification time stayed unchanged. The updated

@@ -668,3 +668,24 @@ Before release, review sanitised capture scope, omission and lock history,
 shared Travel evidence and the incomplete fortnight inputs. Existing active
 stale snapshots need separate review. The candidate has not been published
 or deployed, and no live Deputy or notification test was performed.
+
+### 29 December evidence follow-up
+
+The Month entries on 10 and 11 December close the 19h30 evidence gap.
+The synthetic 7–20 December timesheet reproduces 69h30 with the obsolete
+assignment and 63h30 after verified retirement. Both supplied shared
+snapshots confirm the ten outbound Travel vehicles and a different CCU1
+assignee on 17 December. A different shift ID explains why the original
+read-only audit could miss this pattern. The expanded diagnostic reports
+it for review when the stored shared and personal records support it.
+No existing locked assignment was changed.
+
+The follow-up also covers the later 9h45 duty on 24 December, mixed capture
+times on 31 December and conflicting IDs with identical display names.
+See [updated findings](ROSTER_INTEGRITY_REVIEW.md) for the remaining
+pre-lock evidence, return transport and New Year schedule questions.
+
+The offline gate passed with 38 Python smoke scripts, both responsive
+suites, fresh and upgrade rehearsals and the assignment collision audit.
+An initial late-evening sync fixture failure was isolated to the test
+clock. The six-member scheduler assertions remain unchanged.
