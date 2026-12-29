@@ -186,6 +186,43 @@ class SharedVehicles(unittest.TestCase):
         self.assertFalse(shared_person.get("personal_evidence"))
         self.assertEqual((shared_person["employee_id"], shared_person["vehicle_label"]), (22, "OB"))
 
+    def test_mixed_capture_routes(self):
+        from datetime import datetime
+        from unittest.mock import patch
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 29, 18, tzinfo=tz)
+
+        day = "2026-12-31"
+        def duty(uid, area, role, start, end):
+            return dict(id=uid, employee=17, employeeName="Alpha", location=20, locationName="H-Alexandra Park",
+                        area=area, areaName=role, isPublished=True, isOpen=False,
+                        start=f"{day}T{start}:00+13:00", end=f"{day}T{end}:00+13:00")
+        old = duty(49001, 3001, "CCU2", "14:00", "23:00")
+        updated = [duty(49002, 3002, "684", "11:30", "13:00"), duty(49001, 3003, "VT", "13:00", "22:00")]
+        with patch.object(db, "datetime", Clock):
+            db.save_deputy_web_schedule({"authenticated_employee_id": 17, "extracted_shifts": [old],
+                                         "captured_at": "2026-12-29T10:23:00+13:00"}, owner_user_id=1)
+            db.save_deputy_web_schedule({"extracted_schedule_shifts": updated,
+                                         "captured_at": "2026-12-29T16:53:00+13:00"}, owner_user_id=2)
+            client = TestClient(app, follow_redirects=False)
+            login = client.post("/login", data={"deputy_email": "crew0@example.test", "pin": "1234"})
+            self.assertEqual(login.status_code, 303)
+            page = client.get("/day/" + day)
+            self.assertEqual(page.status_code, 200)
+            self.assertIn("Newer shared roster", page.text)
+            self.assertEqual(crew(page.text), {"Alpha": "684"})
+            self.assertEqual(page.text.count('class="detail-card"'), 1)
+            for view, badge in (("month", "Shared update"), ("list", "Newer shared roster")):
+                page = client.get("/month?year=2026&month=12&view=" + view)
+                self.assertEqual(page.status_code, 200)
+                self.assertIn(badge, page.text)
+            db.save_deputy_web_schedule({"authenticated_employee_id": 17, "extracted_shifts": updated,
+                                         "captured_at": "2026-12-29T18:00:00+13:00"}, owner_user_id=1)
+            self.assertNotIn("Newer shared roster", client.get("/day/" + day).text)
+
     def test_self_travel(self):
         shifts = [dict(r) for r in db.fetch_shifts_for_date(DAY, 1)]
         with db.get_connection() as conn:

@@ -288,22 +288,71 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(build_timesheet_summary(date(2026, 12, 20), 1)["total"], 69.5)
 
     def test_later_shared_lead_in_and_personal_role_refresh(self):
+        from app.notifications import _group_deputy_notification_workdays
         earlier = shift(41010, "CCU2", "14:00", "23:00", 31, 20)
         vehicle = shift(41011, "684", "11:30", "13:00", 31, 20, employeeName="A")
         revised = shift(41010, "VT", "13:00", "22:00", 31, 20, employeeName="A")
         revised["area"] = 41012
         save(0, [earlier])
+        original, = db.fetch_shifts_for_date("2026-12-31", 1)
         save(1, [], shared=[vehicle, revised])
         def active():
             return combine_adjacent_shifts([decorate_shift(r) for r in db.fetch_shifts_for_date("2026-12-31", 1)
                                             if not r["deleted_from_source"]])
-        split = active()
-        self.assertEqual(len(split), 2)
-        self.assertIn("CCU2", split[1]["title"])
+        with db.get_connection() as conn:
+            stored = conn.execute("SELECT * FROM shifts WHERE id=?", (original["id"],)).fetchone()
+            self.assertEqual((stored["title"], stored["source_payload"]), (original["title"], original["source_payload"]))
+        provisional, = active()
+        self.assertIn("VT", provisional["title"])
+        self.assertTrue(provisional["shared_revision"])
+        self.assertEqual((provisional["start_label"], provisional["end_label"]), ("11:30", "22:00"))
+        self.assertEqual(provisional["raw_hours"], 10.5)
+        self.assertEqual(provisional["header_vehicle_label"], "684")
+        self.assertIsNone(db.get_next_upcoming_shift("2026-12-31T13:30:00+13:00", 1))
+        self.assertIsNone(db.get_current_or_next_shift("2026-12-31T22:30:00+13:00", 1))
+        upcoming = db.get_upcoming_shifts(NOW.isoformat(), owner_user_id=1)
+        self.assertIn("VT", upcoming[-1]["title"])
+        alert, = _group_deputy_notification_workdays([dict(row) for row in upcoming], 1)
+        self.assertEqual((alert["notification_role"], alert["notification_rostered_start"]), ("VT", "11:30"))
+        self.assertFalse(alert["changed_since_viewed"])
+        self.assertFalse(db.fetch_personal_assignment_evidence_for_date("2026-12-31"))
         save(2, [vehicle, revised])
         combined, = active()
+        self.assertFalse(combined.get("shared_revision"))
+        self.assertEqual(combined["id"], original["id"])
         self.assertIn("VT", combined["title"])
         self.assertEqual(combined["raw_hours"], 10.5)
+
+    def test_shared_revision_requires_one_compatible_capture(self):
+        target = "2026-12-31"
+        earlier = shift(41010, "CCU2", "14:00", "23:00", 31, 20)
+        vehicle = shift(41011, "684", "11:30", "13:00", 31, 20, employeeName="A")
+        revised = shift(41010, "VT", "13:00", "22:00", 31, 20, employeeName="A")
+        revised["area"] = 41012
+        save(10, [earlier])
+        def personal_role():
+            return db.fetch_shift(1, 1)["title"].split()[-1]
+        save(9, [], shared=[vehicle, revised])
+        self.assertEqual(personal_role(), "CCU2")
+        save(11, [], shared=[vehicle])
+        save(12, [], shared=[revised])
+        self.assertEqual(personal_role(), "CCU2")
+        for minute, change in enumerate([{"employee": 18}, {"isOpen": True}, {"isPublished": False},
+                                         {"location": 21}, {"start": target+"T13:30:00+13:00"}], 13):
+            save(minute, [], shared=[vehicle, {**revised, **change}])
+            self.assertEqual(personal_role(), "CCU2")
+        save(19, [], shared=[vehicle, revised])
+        self.assertEqual(personal_role(), "VT")
+        with db.get_connection() as conn:
+            conn.execute("UPDATE deputy_schedule_observations SET assignment_fingerprint='unmatched' WHERE source_shift_id=41011")
+        self.assertEqual(personal_role(), "CCU2")
+        save(20, [], shared=[vehicle, revised])
+        self.assertEqual(personal_role(), "VT")
+        save(21, [earlier])
+        self.assertEqual(personal_role(), "CCU2")
+        db.lock_completed_events(now=NOW + timedelta(days=21))
+        save(22, [], shared=[vehicle, revised])
+        self.assertEqual(personal_role(), "CCU2")
 
     def test_unchanged_refresh_notification(self):
         from app.notifications import generate_due_notifications, save_notification_preferences

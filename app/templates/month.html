@@ -58,6 +58,7 @@
                   <span class="list-shift-note">{{ shift.description_lines[0] }}</span>
                 {% endif %}
                 {% if shift.self_travel %}<span class="local-travel-note">Making own way</span>{% endif %}
+                {% if shift.shared_revision %}<span class="badge badge-warn">Newer shared roster</span>{% endif %}
                 {% if shift.deleted_from_source or shift.changed_since_viewed or shift.capture_status == "possibly_missing" %}
                   <span class="badge-row">
                     {% if shift.deleted_from_source %}
@@ -153,6 +154,7 @@
                     <span class="shift-meta">{{ shift.display_hours_label }}</span>
                   {% endif %}
                   {% if shift.self_travel %}<span class="shift-self-travel">Own way</span>{% endif %}
+                  {% if shift.shared_revision %}<span class="shift-meta">Shared update</span>{% endif %}
                   {% if shift.deleted_from_source or shift.changed_since_viewed or shift.capture_status == "possibly_missing" %}
                     <span class="badge-row">
                       {% if shift.deleted_from_source %}
@@ -214,6 +216,7 @@
                 <span>{{ item.start_at|day_short }}</span>
                 <strong>{{ item.track_label }}</strong>
                 <span>{{ item.role_chain_label or item.role_label or item.title or "Shift" }} · {{ item.display_start_label or item.start_label }}{% if item.race_type_label %} · {{ item.race_type_label }}{% endif %}</span>
+                {% if item.shared_revision %}<span>Newer shared roster</span>{% endif %}
               </a>
             {% endif %}
           {% endfor %}

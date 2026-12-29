@@ -217,6 +217,9 @@
             {% if shift.capture_status == "possibly_missing" %}
               <span class="badge badge-warn">Possibly missing from latest capture</span>
             {% endif %}
+            {% if shift.shared_revision %}
+              <span class="badge badge-warn">Newer shared roster · awaiting personal refresh</span>
+            {% endif %}
             {% if shift.race_type_label %}
               <span class="badge">{{ shift.race_type_label }}</span>
             {% endif %}

@@ -6661,11 +6661,14 @@ def ensure_shift_mark(conn: sqlite3.Connection, shift_id: int) -> None:
     )
 
 
+PersonalShiftRow = sqlite3.Row | dict[str, object]
+
+
 def fetch_shifts_between(
     start_date: str,
     end_date: str,
     owner_user_id: int | None = None,
-) -> list[sqlite3.Row]:
+) -> list[PersonalShiftRow]:
     owner_sql = ""
     params: list[object] = [start_date, end_date]
     if owner_user_id is not None:
@@ -6691,11 +6694,11 @@ def fetch_shifts_between(
         return _visible_personal_shift_rows(conn, rows, owner_user_id)
 
 
-def fetch_shifts_for_date(date_text: str, owner_user_id: int | None = None) -> list[sqlite3.Row]:
+def fetch_shifts_for_date(date_text: str, owner_user_id: int | None = None) -> list[PersonalShiftRow]:
     return fetch_shifts_between(date_text, date_text, owner_user_id=owner_user_id)
 
 
-def fetch_shift(shift_id: int, owner_user_id: int | None = None) -> sqlite3.Row | None:
+def fetch_shift(shift_id: int, owner_user_id: int | None = None) -> PersonalShiftRow | None:
     owner_sql = ""
     params: list[object] = [shift_id]
     if owner_user_id is not None:
@@ -6808,7 +6811,99 @@ def _canonical_employee_id_conn(conn: sqlite3.Connection, app_user_id: int) -> i
     return _optional_int(row["deputy_employee_id"] if row else None)
 
 
-def _visible_personal_shift_rows(conn: sqlite3.Connection, rows: list[sqlite3.Row], owner_user_id: int | None) -> list[sqlite3.Row]:
+def _paired_shared_revisions(
+    conn: sqlite3.Connection, first: str, last: str, owner: int | None,
+) -> dict[str, dict[str, object]]:
+    """A newer published vehicle and its touching duty must come from one observation.
+
+    Only project a revision of the exact same production assignment. Keep
+    authenticated evidence, timestamps, marks and notification flags intact.
+    """
+    first = max(first, datetime.now(get_settings().timezone).date().isoformat())
+    if first > last:
+        return {}
+    candidates = conn.execute("""
+        SELECT d.*, e.owner_user_id, e.source_shift_uid, s.source_payload AS original_payload,
+               v.source_shift_id AS lead_id, v.area_name AS lead_role,
+               od.assignment_fingerprint AS duty_hash, ov.assignment_fingerprint AS lead_hash
+        FROM deputy_personal_assignment_evidence e
+        JOIN shifts s ON s.owner_user_id=e.owner_user_id AND s.source_uid=e.source_shift_uid
+        JOIN deputy_schedule_shifts d ON d.source_shift_id=e.source_shift_id
+          AND d.employee_id=e.deputy_employee_id AND d.area_location_id=e.area_location_id
+          AND d.date=e.date AND d.is_published=1 AND d.is_open=0 AND TRIM(d.employee_name)!=''
+        JOIN deputy_schedule_shifts v ON v.employee_id=d.employee_id AND v.date=d.date
+          AND v.area_location_id=d.area_location_id AND v.end_at=d.start_at
+          AND v.captured_at=d.captured_at AND v.is_published=1 AND v.is_open=0 AND TRIM(v.employee_name)!=''
+        JOIN shifts lead ON lead.owner_user_id=e.owner_user_id
+          AND lead.source_uid='deputy-web:' || e.owner_user_id || ':' || v.source_shift_id
+          AND lead.source_url_hash='deputy-shared-effective:' || e.owner_user_id
+          AND lead.deleted_from_source=0 AND lead.historical_locked_at IS NULL AND lead.date=d.date
+          AND lead.start_at=v.start_at AND lead.end_at=v.end_at AND lead.capture_status='shared_positive'
+        JOIN deputy_schedule_observations od ON od.source_shift_id=d.source_shift_id
+          AND od.active=1 AND od.last_seen_at=d.captured_at
+        JOIN deputy_schedule_observations ov ON ov.source_shift_id=v.source_shift_id
+          AND ov.active=1 AND ov.last_seen_at=v.captured_at AND ov.observer_key=od.observer_key
+        WHERE e.date BETWEEN ? AND ? AND (? IS NULL OR e.owner_user_id=?)
+          AND e.status='confirmed' AND e.production_position=1 AND e.deputy_employee_id>0
+          AND s.date=e.date AND s.source_status='published' AND s.deleted_from_source=0
+          AND s.start_at=e.start_at AND s.end_at=e.end_at AND v.start_at<v.end_at
+          AND s.historical_locked_at IS NULL AND s.capture_status='confirmed'
+          AND julianday(d.captured_at)>julianday(s.last_synced_at)
+          AND d.start_at<s.end_at AND d.end_at>s.start_at
+          AND (d.start_at!=s.start_at OR d.end_at!=s.end_at OR d.area_name!=e.raw_role_label)
+          AND NOT EXISTS (SELECT 1 FROM deputy_event_locks l
+                          WHERE l.date=e.date AND l.area_location_id=e.area_location_id)
+    """, (first, last, owner, owner)).fetchall()
+    result = {}
+    paired_leads = {}
+    ambiguous = set()
+    for candidate in candidates:
+        row = dict(candidate)
+        if not _looks_like_crew_vehicle(row["lead_role"]) or not classify_deputy_evidence(
+            row["area_name"], production_keys=CORE_EVENT_POSITION_KEYS, production_aliases=EVENT_POSITION_ALIASES,
+        ).production_position:
+            continue
+        if schedule_assignment_fingerprint(row) != row["duty_hash"]:
+            continue
+        lead = conn.execute("SELECT * FROM deputy_schedule_shifts WHERE source_shift_id=?", (row["lead_id"],)).fetchone()
+        if not lead or schedule_assignment_fingerprint(dict(lead)) != row["lead_hash"]:
+            continue
+        payload = _json_loads_dict(row["original_payload"])
+        original = payload.get("normalised") or {}
+        if (not isinstance(original, dict) or original.get("source") != "deputy_web"
+                or original.get("employee_id") != row["employee_id"]
+                or original.get("area_location_id") != row["area_location_id"]):
+            continue
+        owner_id = row["owner_user_id"]
+        identities = _effective_personal_roster_identities_conn(conn, owner_id)
+        if len(identities) != 1 or identities[0]["deputy_employee_id"] != row["employee_id"]:
+            continue
+        values = _deputy_web_shift_values({
+            "id": row["source_shift_id"], "employee": row["employee_id"], "area": row["area_id"],
+            "areaName": row["area_name"], "location": row["area_location_id"],
+            "locationName": original.get("source_code"), "start": row["start_at"], "end": row["end_at"],
+            "isPublished": True, "note": row["note"],
+        }, {}, {}, row["captured_at"], "", owner_id)
+        if not values or values["source_uid"] != row["source_shift_uid"]:
+            continue
+        uid = row["source_shift_uid"]
+        lead_id = row["lead_id"]
+        if uid in result and result[uid]["shared_lead_id"] != lead_id:
+            ambiguous.add(uid)
+        if lead_id in paired_leads and paired_leads[lead_id] != uid:
+            ambiguous.update((uid, paired_leads[lead_id]))
+        paired_leads[lead_id] = uid
+        normalized = _json_loads_dict(values["source_payload"])["normalised"]
+        normalized["source"] = "deputy_shared_effective_roster"
+        payload["normalised"] = normalized
+        result[row["source_shift_uid"]] = {
+            **{key: values[key] for key in ("title", "start_at", "end_at", "raw_hours", "paid_hours", "description")},
+            "source_payload": json_dumps(payload), "shared_revision": True, "shared_lead_id": lead_id,
+        }
+    return {uid: revision for uid, revision in result.items() if uid not in ambiguous}
+
+
+def _visible_personal_shift_rows(conn: sqlite3.Connection, rows: list[sqlite3.Row], owner_user_id: int | None) -> list[PersonalShiftRow]:
     if owner_user_id is None:
         return rows
     # Existing legacy rows need the trusted directory link too: an earlier
@@ -6816,13 +6911,22 @@ def _visible_personal_shift_rows(conn: sqlite3.Connection, rows: list[sqlite3.Ro
     employee_id = _canonical_employee_id_conn(conn, owner_user_id) or _authenticated_employee_id_conn(conn, owner_user_id)
     if employee_id is None:
         return rows
-    return [row for row in rows if not (
+    visible = [row for row in rows if not (
         _shift_payload_source(row) in {"deputy_web", "deputy_shared_effective_roster"}
         and _optional_int((_json_loads_dict(str(row["source_payload"] or "")).get("normalised") or {}).get("employee_id")) not in (None, employee_id)
     )]
+    dates = [row["date"] for row in visible if row["date"]]
+    if not dates:
+        return visible
+    revisions = _paired_shared_revisions(conn, min(dates), max(dates), owner_user_id)
+    if not revisions:
+        return visible
+    projected = [{**dict(row), **revisions[row["source_uid"]]} if row["source_uid"] in revisions else row
+                 for row in visible]
+    return sorted(projected, key=lambda item: (item["start_at"], item["id"]))
 
 
-def filter_visible_personal_shift_rows(rows: list[sqlite3.Row], owner_user_id: int | None) -> list[sqlite3.Row]:
+def filter_visible_personal_shift_rows(rows: list[sqlite3.Row], owner_user_id: int | None) -> list[PersonalShiftRow]:
     with get_connection() as conn:
         return _visible_personal_shift_rows(conn, rows, owner_user_id)
 
@@ -10162,7 +10266,7 @@ def fetch_personal_assignment_evidence_for_date(
         location_sql = f"AND e.area_location_id IN ({placeholders})"
         params.extend(location_ids)
     with get_connection() as conn:
-        return conn.execute(
+        rows = conn.execute(
             f"""
             SELECT e.*, u.display_name,
                    COALESCE(p.canonical_display_name, u.display_name) AS employee_name,
@@ -10177,6 +10281,10 @@ def fetch_personal_assignment_evidence_for_date(
             """,
             params,
         ).fetchall()
+        # The shared crew already contains this duty. Do not append its
+        # superseded role as a second personally confirmed position.
+        revisions = _paired_shared_revisions(conn, date_text, date_text, None)
+        return [row for row in rows if row["source_shift_uid"] not in revisions]
 
 
 def _personal_snapshot_locked(
@@ -11020,9 +11128,11 @@ def get_last_successful_sync() -> sqlite3.Row | None:
     return row
 
 
-def get_next_upcoming_shift(now_iso: str, owner_user_id: int | None = None) -> sqlite3.Row | None:
+def get_next_upcoming_shift(now_iso: str, owner_user_id: int | None = None) -> PersonalShiftRow | None:
+    # A paired shared revision may move the start. Select the day, then
+    # apply time cutoffs to the effective rows in all three upcoming queries.
     owner_sql = ""
-    params: list[object] = [now_iso]
+    params: list[object] = [now_iso[:10]]
     if owner_user_id is not None:
         owner_sql = "AND owner_user_id = ?"
         params.append(owner_user_id)
@@ -11039,12 +11149,12 @@ def get_next_upcoming_shift(now_iso: str, owner_user_id: int | None = None) -> s
             params,
         ).fetchall()
         visible_rows = _visible_personal_shift_rows(conn, rows, owner_user_id)
-    return visible_rows[0] if visible_rows else None
+    return next((row for row in visible_rows if row["start_at"] >= now_iso), None)
 
 
-def get_current_or_next_shift(now_iso: str, owner_user_id: int | None = None) -> sqlite3.Row | None:
+def get_current_or_next_shift(now_iso: str, owner_user_id: int | None = None) -> PersonalShiftRow | None:
     owner_sql = ""
-    params: list[object] = [now_iso]
+    params: list[object] = [now_iso[:10]]
     if owner_user_id is not None:
         owner_sql = "AND owner_user_id = ?"
         params.append(owner_user_id)
@@ -11065,12 +11175,12 @@ def get_current_or_next_shift(now_iso: str, owner_user_id: int | None = None) ->
             params,
         ).fetchall()
         visible_rows = _visible_personal_shift_rows(conn, rows, owner_user_id)
-    return visible_rows[0] if visible_rows else None
+    return next((row for row in visible_rows if row["end_at"] >= now_iso), None)
 
 
-def get_upcoming_shifts(now_iso: str, limit: int = 5, owner_user_id: int | None = None) -> list[sqlite3.Row]:
+def get_upcoming_shifts(now_iso: str, limit: int = 5, owner_user_id: int | None = None) -> list[PersonalShiftRow]:
     owner_sql = ""
-    params: list[object] = [now_iso]
+    params: list[object] = [now_iso[:10]]
     if owner_user_id is not None:
         owner_sql = "AND s.owner_user_id = ?"
         params.append(owner_user_id)
@@ -11093,7 +11203,7 @@ def get_upcoming_shifts(now_iso: str, limit: int = 5, owner_user_id: int | None 
             params[:-1],
         ).fetchall()
         visible_rows = _visible_personal_shift_rows(conn, rows, owner_user_id)
-    return visible_rows[:limit]
+    return [row for row in visible_rows if row["start_at"] >= now_iso][:limit]
 
 
 def write_sync_log(summary: dict[str, object]) -> None:
